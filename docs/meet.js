@@ -99,35 +99,62 @@
   try { navigator.mediaDevices.dispatchEvent(new Event('devicechange')); } catch { /* ignore */ }
 
   // ---------- ears: the other people in the call ----------
-  // Meet's incoming audio is found three ways, so it works however Meet plays it and even when the bookmark is clicked
-  // mid-call: (1) Meet's call connections (RTCPeerConnection), caught the next time Meet calls one of their methods (it
-  // asks for statistics every second or so); (2) media elements Meet hands a stream to from now on, attached to the page or
-  // not; (3) <audio>/<video> elements already on the page.
+  // Meet's incoming audio is found several ways, so it works however Meet plays it and even when the bookmark is clicked
+  // mid-call: (1) the call's receivers (RTCRtpReceiver/RTCRtpTransceiver), caught the next time Meet asks one for levels
+  // or statistics; (2) streams Meet reads or hands to a media element from now on, attached to the page or not; (3)
+  // <audio>/<video> elements already on the page. Meet freezes RTCPeerConnection itself, so it is not touched, and every
+  // hook is skipped quietly if Meet has locked it: the panel must always load.
   const ears = ctx.createGain();
   myMic.connect(ears);
   const heard = new Map(); // track id -> { node, keep, track }
-  const pcs = new Set();
+  const receivers = new Set();
   const streams = new Set();
-  const P = RTCPeerConnection.prototype;
-  for (const name of ['getStats', 'getReceivers', 'getTransceivers', 'getSenders', 'addIceCandidate', 'setRemoteDescription', 'setLocalDescription', 'createOffer', 'createAnswer', 'addTrack', 'addTransceiver']) {
-    const orig = P[name];
-    if (typeof orig !== 'function') continue;
-    P[name] = function (...args) { if (this.connectionState !== 'closed') pcs.add(this); return orig.apply(this, args); };
+  // Wrap a method or an accessor; `see(thisArg)` runs first. Never throws.
+  function hook(proto, name, see) {
+    try {
+      const d = proto && Object.getOwnPropertyDescriptor(proto, name);
+      if (!d || !d.configurable) return false;
+      if (typeof d.value === 'function') {
+        const orig = d.value;
+        Object.defineProperty(proto, name, { ...d, value: function (...args) { try { see(this); } catch { /* ignore */ } return orig.apply(this, args); } });
+      } else if (d.get) {
+        const get = d.get;
+        Object.defineProperty(proto, name, { ...d, get() { const v = get.call(this); try { see(this, v); } catch { /* ignore */ } return v; } });
+      } else return false;
+      return true;
+    } catch { return false; }
   }
+  const seeReceiver = (rc) => { if (rc instanceof RTCRtpReceiver) receivers.add(rc); };
+  const seeStream = (st) => { if (st instanceof MediaStream) streams.add(st); };
+  const tracks = new Set(); // audio tracks Meet has touched since the click (best effort for a click made mid-call)
+  const seeTrack = (t) => { if (t instanceof MediaStreamTrack) tracks.add(t); };
+  if (window.RTCRtpReceiver) for (const n of ['getSynchronizationSources', 'getContributingSources', 'getStats', 'getParameters', 'track']) hook(RTCRtpReceiver.prototype, n, seeReceiver);
+  if (window.RTCRtpTransceiver) hook(RTCRtpTransceiver.prototype, 'receiver', (_tx, rc) => seeReceiver(rc));
+  if (window.RTCTrackEvent) {
+    hook(RTCTrackEvent.prototype, 'receiver', (_e, rc) => seeReceiver(rc));
+    hook(RTCTrackEvent.prototype, 'track', (_e, t) => seeTrack(t));
+    hook(RTCTrackEvent.prototype, 'streams', (_e, list) => { for (const st of list || []) seeStream(st); });
+  }
+  for (const n of ['readyState', 'enabled', 'muted']) hook(MediaStreamTrack.prototype, n, seeTrack);
+  for (const n of ['getAudioTracks', 'getTracks']) hook(MediaStream.prototype, n, seeStream);
   const srcDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'srcObject');
-  Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', {
-    ...srcDesc,
-    set(v) { if (v instanceof MediaStream) streams.add(v); srcDesc.set.call(this, v); },
-  });
+  try {
+    Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', {
+      ...srcDesc,
+      set(v) { seeStream(v); srcDesc.set.call(this, v); },
+    });
+  } catch { /* locked: the other ways still work */ }
   const origPlay = HTMLMediaElement.prototype.play;
-  HTMLMediaElement.prototype.play = function (...args) {
-    const so = srcDesc.get.call(this);
-    if (so instanceof MediaStream) streams.add(so);
-    return origPlay.apply(this, args);
-  };
+  hook(HTMLMediaElement.prototype, 'play', (el) => seeStream(srcDesc.get.call(el)));
 
+  const own = new WeakSet(dest.stream.getAudioTracks()); // the agent's voice: never something to listen to
+  // Not call audio: a microphone (its settings have a groupId; ours too) or a Web Audio stream (deviceId "WebAudio-…",
+  // e.g. the agent's own voice). Chrome gives the call's incoming tracks a bare deviceId and no groupId.
+  const isLocal = (t) => {
+    try { const st = t.getSettings(); return !!st.groupId || String(st.deviceId || '').startsWith('WebAudio-'); } catch { return false; }
+  };
   function listen(t) {
-    if (!t || t.kind !== 'audio' || heard.has(t.id) || t.readyState !== 'live' || handedOut.has(t)) return;
+    if (!t || t.kind !== 'audio' || heard.has(t.id) || t.readyState !== 'live' || handedOut.has(t) || own.has(t) || isLocal(t)) return;
     try {
       const stream = new MediaStream([t]);
       // Chrome only lets Web Audio read a call's incoming track while a media element plays it: keep a silent one.
@@ -141,9 +168,14 @@
     } catch { /* not readable */ }
   }
   function scanEars() {
-    for (const pc of pcs) {
-      if (pc.connectionState === 'closed') { pcs.delete(pc); continue; }
-      try { for (const r of pc.getReceivers()) listen(r.track); } catch { /* ignore */ }
+    for (const rc of receivers) {
+      const t = rc.track;
+      if (!t || t.readyState !== 'live') { receivers.delete(rc); continue; }
+      listen(t);
+    }
+    for (const t of tracks) {
+      if (t.readyState !== 'live') { tracks.delete(t); continue; }
+      if (t.kind === 'audio') listen(t); else tracks.delete(t);
     }
     for (const st of streams) {
       if (!st.active) { streams.delete(st); continue; }
@@ -507,7 +539,7 @@ summary { cursor: pointer; }
     ui.stepText.replaceChildren();
     if (live) ui.stepText.append('Meet is using the ', el('b', { text: 'AI agent' }), ' microphone.');
     else ui.stepText.append('In Meet: ', el('b', { text: 'Settings → Audio → Microphone' }), ' → ', el('b', { text: LABEL }));
-    ui.ears.textContent = heard.size ? 'The agent can hear the call (' + heard.size + (heard.size === 1 ? ' audio stream).' : ' audio streams).') : 'The agent cannot hear anyone in the call yet.';
+    ui.ears.textContent = heard.size ? 'The agent can hear the call (' + heard.size + (heard.size === 1 ? ' audio stream).' : ' audio streams).') : 'The agent cannot hear anyone yet. If people are already talking, reload this tab and click the bookmark before you join.';
     ui.ears.className = 'step' + (heard.size ? '' : ' warn');
     ui.go.disabled = !!call;
     ui.stop.disabled = !call;
@@ -536,6 +568,9 @@ summary { cursor: pointer; }
 
   window.__wintunnel = {
     show() { ui.panel.hidden = false; render(); },
+    // what the ears have found (for troubleshooting)
+    debug: () => ({ receivers: receivers.size, streams: streams.size, tracks: tracks.size, heard: heard.size,
+      candidates: [...streams].flatMap((st) => st.getAudioTracks()).concat([...tracks]).map((t) => ({ kind: t.kind, state: t.readyState, local: isLocal(t), settings: (() => { try { return t.getSettings(); } catch { return null; } })() })) }),
     // for the checks
     state: () => ({ inCall: !!call, connected: !!(call && call.started), heard: heard.size, micInUse: [...handedOut].some((t) => t.readyState === 'live'), log: log.slice(), status, loudSec, speaking: !!(call && (call.playing.size > 0 || ctx.currentTime < call.playAt)) }),
   };
