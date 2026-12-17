@@ -19,7 +19,7 @@
   // Phone mode, on any page but Meet (e.g. a browser phone app): the agent's voice goes straight onto each call's line
   // (whatever microphone the app picked), and the agent starts when a call connects and stops when it ends.
   const PHONE = window.__wintunnelMode ? window.__wintunnelMode === 'phone' : location.hostname !== 'meet.google.com';
-  // All three are public clinic-info callers with a 60 s call cap. The first is the default.
+  // All are public clinic-info callers (call cap 1 hour since 18 Dec 2026). The first is the default.
   const AGENTS = [
     { id: DEFAULT_AGENT, label: 'Filipino – Maria' },
     { id: 'agent_0801m9zxyf9fe9jtbw8jh1rmt39y', label: 'German – Anna' },
@@ -31,14 +31,16 @@
   // Created at once (a suspended context still gives Meet a live, silent track); resumed by the Start click.
   const ctx = new AudioContext();
   const dest = ctx.createMediaStreamDestination(); // what Meet sends to the call
+  const out = ctx.createGain(); // everything sent to the call; 0 while muted
+  out.connect(dest);
   const voice = ctx.createGain(); // the agent's voice
-  voice.connect(dest);
+  voice.connect(out);
   const monitor = ctx.createGain(); // the agent's voice on this computer
   voice.connect(monitor);
   monitor.connect(ctx.destination);
   const myMic = ctx.createGain(); // the host's own voice, when "send my voice too" is on
   myMic.gain.value = 0;
-  myMic.connect(dest); // the meeting hears the host; `ears` (below) lets the agent hear the host too
+  myMic.connect(out); // the meeting hears the host; `ears` (below) lets the agent hear the host too
   let myMicStream = null;
 
   // ---------- the virtual microphone ----------
@@ -198,7 +200,7 @@
       if (h.track.readyState !== 'live') { h.node.disconnect(); srcDesc.set.call(h.keep, null); heard.delete(id); }
     }
   }
-  setInterval(() => { if (PHONE) swapSenders(); scanEars(); if (PHONE) phoneTick(); render(); }, 1000);
+  setInterval(() => { if (PHONE) swapSenders(); scanEars(); if (PHONE) phoneTick(); applyMute(); render(); }, 1000);
 
   // ---------- phone mode: the call's line ----------
   // Phone apps may open the microphone once at load and reuse it, so asking for the mic is not enough: every audio sender of
@@ -212,6 +214,7 @@
   let callHeard = false; // the agent has heard the caller during this call
   let lostTicks = 0;
   let swaps = 0;
+  const origOf = new WeakMap(); // agent track on a sender -> the app's own mic track it replaced
   if (PHONE && window.RTCPeerConnection) {
     const seePc = (pc) => { if (pc instanceof RTCPeerConnection) pcs.add(pc); };
     for (const n of ['getStats', 'getSenders', 'getReceivers', 'getTransceivers', 'addTrack', 'addTransceiver', 'setLocalDescription',
@@ -234,6 +237,7 @@
         const t = s.track;
         if (!t || t.kind !== 'audio' || handedOut.has(t)) continue;
         const mine = makeTrack();
+        origOf.set(mine, t);
         if (!onLine.has(pc)) onLine.set(pc, []);
         onLine.get(pc).push(mine);
         s.replaceTrack(mine).then(() => { swaps++; }, () => { mine.stop(); });
@@ -252,6 +256,12 @@
     callHeard = false;
     lostTicks = 0;
   }
+  // The app's own mute button: it disables its mic track (now off the line) or the agent track it was handed.
+  const appMuted = () => [...pcs].some((pc) => {
+    try {
+      return isConnected(pc) && pc.getSenders().some((s) => s.track && handedOut.has(s.track) && (!s.track.enabled || (origOf.get(s.track) && !origOf.get(s.track).enabled)));
+    } catch { return false; }
+  });
   function phoneTick() {
     const conn = [...pcs].filter(isConnected);
     if (!call && !starting) {
@@ -519,6 +529,8 @@ input[hidden] { display: none; }
 .go { all: unset; flex: 1; text-align: center; cursor: pointer; padding: 9px 0; border-radius: 8px; background: #8ab4f8; color: #202124; font-weight: 500;
   transition: transform .14s ease-out, opacity .14s ease-out; }
 .go.stop { background: #f28b82; }
+.go.mute { background: #3c4043; color: #e8eaed; }
+.go.mute.on { background: #fdd663; color: #202124; }
 .go:active:not([disabled]) { transform: scale(.97); }
 .go[disabled] { opacity: .4; cursor: not-allowed; }
 .go:focus-visible, .x:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 2px; }
@@ -550,6 +562,8 @@ summary { cursor: pointer; }
   ui.barge = el('input', { type: 'checkbox', checked: false });
   ui.auto = el('input', { type: 'checkbox', checked: true });
   ui.go = el('button', { class: 'go', type: 'button', text: 'Start call' });
+  ui.mute = el('button', { class: 'go mute', type: 'button', text: 'Mute', title: 'The call hears nothing from this side (the agent or you) until you unmute' });
+  ui.mute.setAttribute('aria-pressed', 'false');
   ui.stop = el('button', { class: 'go stop', type: 'button', text: 'End call', disabled: true });
   ui.ears = el('div', { class: 'step' });
   ui.status = el('div', { class: 'status', role: 'status' });
@@ -566,7 +580,7 @@ summary { cursor: pointer; }
     el('label', {}, [ui.hear, 'Hear the agent on this computer']),
     el('label', {}, [ui.mine, 'Send my voice too (use headphones)']),
     el('label', { title: 'Off: the agent hears nothing while it talks, so it never hears itself. On: people can talk over it, but everyone must use headphones.' }, [ui.barge, 'Let people interrupt the agent']),
-    el('div', { class: 'btns' }, [ui.go, ui.stop]),
+    el('div', { class: 'btns' }, [ui.go, ui.mute, ui.stop]),
     ui.status,
     ui.log,
   ]);
@@ -580,6 +594,16 @@ summary { cursor: pointer; }
     start();
   };
   ui.stop.onclick = () => end();
+  let panelMuted = false;
+  const mutedBy = () => (panelMuted ? 'panel' : PHONE && appMuted() ? 'app' : '');
+  function applyMute() {
+    const m = mutedBy();
+    out.gain.value = m ? 0 : 1;
+    ui.mute.classList.toggle('on', !!m);
+    ui.mute.setAttribute('aria-pressed', String(!!m));
+    ui.mute.textContent = m === 'panel' ? 'Unmute' : m === 'app' ? 'App muted' : 'Mute';
+  }
+  ui.mute.onclick = () => { panelMuted = !panelMuted; applyMute(); };
   ui.agent.onchange = () => {
     ui.custom.hidden = ui.agent.value !== OTHER;
     if (ui.agent.value !== OTHER) localStorage.setItem(AGENT_KEY, ui.agent.value);
@@ -680,6 +704,6 @@ summary { cursor: pointer; }
       receivers: receivers.size, streams: streams.size, heard: heard.size,
       candidates: [...streams].flatMap((st) => st.getAudioTracks()).map((t) => ({ kind: t.kind, state: t.readyState, fromCall: remote.has(t), local: isLocal(t), settings: (() => { try { return t.getSettings(); } catch { return null; } })() })) }),
     // for the checks
-    state: () => ({ phone: PHONE, onLine: PHONE && lineLive(), autoCall, inCall: !!call, connected: !!(call && call.started), heard: heard.size, micInUse: [...handedOut].some((t) => t.readyState === 'live'), log: log.slice(), status, loudSec, speaking: !!(call && (call.playing.size > 0 || ctx.currentTime < call.playAt)), guarded: !!(call && agentTalking(call)) }),
+    state: () => ({ muted: mutedBy(), phone: PHONE, onLine: PHONE && lineLive(), autoCall, inCall: !!call, connected: !!(call && call.started), heard: heard.size, micInUse: [...handedOut].some((t) => t.readyState === 'live'), log: log.slice(), status, loudSec, speaking: !!(call && (call.playing.size > 0 || ctx.currentTime < call.playAt)), guarded: !!(call && agentTalking(call)) }),
   };
 })();

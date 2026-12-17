@@ -1,8 +1,8 @@
 # win_tunnel
 
 Talk to an AI voice agent that speaks **Filipino (Maria)**, **German (Anna)**, **French (Sophie)** or **Hindi (Priya)**, from your laptop or inside a
-Zoom/Meet/Teams call. It is one file, with no install and no account. Calls end on their own
-after about 1 minute.
+Zoom/Meet/Teams call. It is one file, with no install and no account. The agent hangs up on its own when
+its task is done (or after one hour).
 
 **Google Meet, any computer:** use the bookmark at **https://geekofycoder.github.io/win_tunnel/**: nothing to
 install. It adds an "AI agent (win_tunnel)" microphone to Meet; pick it, click **Start call**, and the agent talks with
