@@ -359,7 +359,7 @@
   const TAIL = 0.7;
   const agentTalking = (c) => c.playing.size > 0 || ctx.currentTime < c.playAt + TAIL;
 
-  const proc = ctx.createScriptProcessor(4096, 1, 1);
+  const proc = ctx.createScriptProcessor(2048, 1, 1); // ~43 ms per chunk sent to the agent
   ears.connect(proc);
   const sink = ctx.createGain();
   sink.gain.value = 0;
@@ -414,6 +414,11 @@
     localStorage.setItem(AGENT_KEY, agent);
     log.length = 0; // each call starts with its own transcript, so two agents never share one
     const ws = new WebSocket('wss://api.elevenlabs.io/v1/convai/conversation?agent_id=' + encodeURIComponent(agent));
+    // Phone mode, "wait for hello": no opening line, so the agent says nothing into the ringing; it greets the person when
+    // they first speak. (The agents allow this override and wait up to 45 s for that first word.)
+    if (PHONE && ui.wait.checked) {
+      ws.onopen = () => ws.send(JSON.stringify({ type: 'conversation_initiation_client_data', conversation_config_override: { agent: { first_message: '' } } }));
+    }
     const c = { ws, inFmt: null, outFmt: null, up: null, playAt: 0, playing: new Set(), cutId: -1, started: 0, ended: false };
     call = c;
     status = 'Connecting…';
@@ -560,7 +565,11 @@ summary { cursor: pointer; }
   ui.hear = el('input', { type: 'checkbox', checked: true });
   ui.mine = el('input', { type: 'checkbox', checked: false });
   ui.barge = el('input', { type: 'checkbox', checked: false });
-  ui.auto = el('input', { type: 'checkbox', checked: true });
+  // Phone-mode choices, remembered on this site.
+  const pref = (k, d) => { try { const v = localStorage.getItem('wintunnel:' + k); return v === null ? d : v === '1'; } catch { return d; } };
+  ui.auto = el('input', { type: 'checkbox', checked: pref('auto', true) });
+  ui.wait = el('input', { type: 'checkbox', checked: pref('wait', true) });
+  for (const k of ['auto', 'wait']) ui[k].addEventListener('change', () => { try { localStorage.setItem('wintunnel:' + k, ui[k].checked ? '1' : '0'); } catch { /* storage blocked */ } });
   ui.go = el('button', { class: 'go', type: 'button', text: 'Start call' });
   ui.mute = el('button', { class: 'go mute', type: 'button', text: 'Mute', title: 'The call hears nothing from this side (the agent or you) until you unmute' });
   ui.mute.setAttribute('aria-pressed', 'false');
@@ -576,7 +585,10 @@ summary { cursor: pointer; }
     el('div', { class: 'step' }, [ui.dot, ui.stepText]),
     ui.ears,
     el('div', { class: 'field' }, [el('label', { htmlFor: 'agent', text: 'Agent' }), ui.agent, ui.custom]),
-    ...(PHONE ? [el('label', { title: 'For incoming calls: the agent starts when a call connects and stops when it ends. For calls you place, untick this and click Start call when the person says hello.' }, [ui.auto, 'Answer each call by itself'])] : []),
+    ...(PHONE ? [
+      el('label', { title: 'The agent joins every call, incoming or placed, when it connects, and leaves when it ends. Off: use Start call and End call.' }, [ui.auto, 'Agent takes every call']),
+      el('label', { title: 'The agent stays quiet (also while it rings) until the other person speaks, then greets them. Off: it greets as soon as it joins.' }, [ui.wait, 'Wait for them to say hello']),
+    ] : []),
     el('label', {}, [ui.hear, 'Hear the agent on this computer']),
     el('label', {}, [ui.mine, 'Send my voice too (use headphones)']),
     el('label', { title: 'Off: the agent hears nothing while it talks, so it never hears itself. On: people can talk over it, but everyone must use headphones.' }, [ui.barge, 'Let people interrupt the agent']),
