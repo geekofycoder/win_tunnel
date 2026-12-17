@@ -124,18 +124,22 @@
       return true;
     } catch { return false; }
   }
+  // Only audio the call itself delivers is listened to: tracks of an RTCRtpReceiver or of an RTCTrackEvent. Anything else
+  // (Meet's own processed copy of the microphone, the host's mic, the agent's voice) is never sent to the agent.
+  const remote = new WeakSet();
   const seeReceiver = (rc) => { if (rc instanceof RTCRtpReceiver) receivers.add(rc); };
   const seeStream = (st) => { if (st instanceof MediaStream) streams.add(st); };
-  const tracks = new Set(); // audio tracks Meet has touched since the click (best effort for a click made mid-call)
-  const seeTrack = (t) => { if (t instanceof MediaStreamTrack) tracks.add(t); };
+  const seeTrack = (t) => { if (t instanceof MediaStreamTrack) remote.add(t); };
   if (window.RTCRtpReceiver) for (const n of ['getSynchronizationSources', 'getContributingSources', 'getStats', 'getParameters', 'track']) hook(RTCRtpReceiver.prototype, n, seeReceiver);
   if (window.RTCRtpTransceiver) hook(RTCRtpTransceiver.prototype, 'receiver', (_tx, rc) => seeReceiver(rc));
   if (window.RTCTrackEvent) {
     hook(RTCTrackEvent.prototype, 'receiver', (_e, rc) => seeReceiver(rc));
     hook(RTCTrackEvent.prototype, 'track', (_e, t) => seeTrack(t));
-    hook(RTCTrackEvent.prototype, 'streams', (_e, list) => { for (const st of list || []) seeStream(st); });
+    // The streams of a track event hold the call's incoming tracks: they count as call audio too.
+    hook(RTCTrackEvent.prototype, 'streams', (_e, list) => {
+      for (const st of list || []) { seeStream(st); for (const t of st.getTracks()) seeTrack(t); }
+    });
   }
-  for (const n of ['readyState', 'enabled', 'muted']) hook(MediaStreamTrack.prototype, n, seeTrack);
   for (const n of ['getAudioTracks', 'getTracks']) hook(MediaStream.prototype, n, seeStream);
   const srcDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'srcObject');
   try {
@@ -154,7 +158,7 @@
     try { const st = t.getSettings(); return !!st.groupId || String(st.deviceId || '').startsWith('WebAudio-'); } catch { return false; }
   };
   function listen(t) {
-    if (!t || t.kind !== 'audio' || heard.has(t.id) || t.readyState !== 'live' || handedOut.has(t) || own.has(t) || isLocal(t)) return;
+    if (!t || !remote.has(t) || t.kind !== 'audio' || heard.has(t.id) || t.readyState !== 'live' || handedOut.has(t) || own.has(t) || isLocal(t)) return;
     try {
       const stream = new MediaStream([t]);
       // Chrome only lets Web Audio read a call's incoming track while a media element plays it: keep a silent one.
@@ -171,11 +175,8 @@
     for (const rc of receivers) {
       const t = rc.track;
       if (!t || t.readyState !== 'live') { receivers.delete(rc); continue; }
+      remote.add(t);
       listen(t);
-    }
-    for (const t of tracks) {
-      if (t.readyState !== 'live') { tracks.delete(t); continue; }
-      if (t.kind === 'audio') listen(t); else tracks.delete(t);
     }
     for (const st of streams) {
       if (!st.active) { streams.delete(st); continue; }
@@ -265,6 +266,10 @@
   const log = []; // transcript lines
   let status = '';
   let loudSec = 0; // seconds of non-silent audio sent to the agent (for the checks)
+  // Echo guard: while the agent talks (and 0.7 s after), it is sent silence, so it can't hear itself coming back from a
+  // speaker in the room or someone's open mic. Off when "Let people interrupt the agent" is ticked.
+  const TAIL = 0.7;
+  const agentTalking = (c) => c.playing.size > 0 || ctx.currentTime < c.playAt + TAIL;
 
   const proc = ctx.createScriptProcessor(4096, 1, 1);
   ears.connect(proc);
@@ -275,7 +280,8 @@
   proc.onaudioprocess = (e) => {
     const c = call;
     if (!c || !c.inFmt || c.ws.readyState !== WebSocket.OPEN) return;
-    const input = e.inputBuffer.getChannelData(0);
+    let input = e.inputBuffer.getChannelData(0);
+    if (!ui.barge.checked && agentTalking(c)) input = new Float32Array(input.length);
     let peak = 0;
     for (let i = 0; i < input.length; i++) peak = Math.max(peak, Math.abs(input[i]));
     if (peak > 0.01) loudSec += input.length / ctx.sampleRate;
@@ -462,6 +468,7 @@ summary { cursor: pointer; }
   const agentId = () => ((ui.agent.value === OTHER ? ui.custom.value : ui.agent.value) || DEFAULT_AGENT).trim();
   ui.hear = el('input', { type: 'checkbox', checked: true });
   ui.mine = el('input', { type: 'checkbox', checked: false });
+  ui.barge = el('input', { type: 'checkbox', checked: false });
   ui.go = el('button', { class: 'go', type: 'button', text: 'Start call' });
   ui.stop = el('button', { class: 'go stop', type: 'button', text: 'End call', disabled: true });
   ui.ears = el('div', { class: 'step' });
@@ -477,6 +484,7 @@ summary { cursor: pointer; }
     el('div', { class: 'field' }, [el('label', { htmlFor: 'agent', text: 'Agent' }), ui.agent, ui.custom]),
     el('label', {}, [ui.hear, 'Hear the agent on this computer']),
     el('label', {}, [ui.mine, 'Send my voice too (use headphones)']),
+    el('label', { title: 'Off: the agent hears nothing while it talks, so it never hears itself. On: people can talk over it, but everyone must use headphones.' }, [ui.barge, 'Let people interrupt the agent']),
     el('div', { class: 'btns' }, [ui.go, ui.stop]),
     ui.status,
     ui.log,
@@ -569,9 +577,9 @@ summary { cursor: pointer; }
   window.__wintunnel = {
     show() { ui.panel.hidden = false; render(); },
     // what the ears have found (for troubleshooting)
-    debug: () => ({ receivers: receivers.size, streams: streams.size, tracks: tracks.size, heard: heard.size,
-      candidates: [...streams].flatMap((st) => st.getAudioTracks()).concat([...tracks]).map((t) => ({ kind: t.kind, state: t.readyState, local: isLocal(t), settings: (() => { try { return t.getSettings(); } catch { return null; } })() })) }),
+    debug: () => ({ receivers: receivers.size, streams: streams.size, heard: heard.size,
+      candidates: [...streams].flatMap((st) => st.getAudioTracks()).map((t) => ({ kind: t.kind, state: t.readyState, fromCall: remote.has(t), local: isLocal(t), settings: (() => { try { return t.getSettings(); } catch { return null; } })() })) }),
     // for the checks
-    state: () => ({ inCall: !!call, connected: !!(call && call.started), heard: heard.size, micInUse: [...handedOut].some((t) => t.readyState === 'live'), log: log.slice(), status, loudSec, speaking: !!(call && (call.playing.size > 0 || ctx.currentTime < call.playAt)) }),
+    state: () => ({ inCall: !!call, connected: !!(call && call.started), heard: heard.size, micInUse: [...handedOut].some((t) => t.readyState === 'live'), log: log.slice(), status, loudSec, speaking: !!(call && (call.playing.size > 0 || ctx.currentTime < call.playAt)), guarded: !!(call && agentTalking(call)) }),
   };
 })();
