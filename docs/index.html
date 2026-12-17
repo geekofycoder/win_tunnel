@@ -40,12 +40,13 @@
     <li>Join your meeting at <b>meet.google.com</b> in Chrome or Edge.</li>
     <li>Click the <b>win_tunnel</b> bookmark. A small panel opens.</li>
     <li>In Meet, open <b>Settings → Audio → Microphone</b> and pick <b>AI agent (win_tunnel)</b>.</li>
-    <li>Click <b>Start call</b> on the panel. The agent greets the meeting, and what is said appears on the panel.</li>
+    <li>Pick the agent on the panel: <b>Filipino – Maria</b>, <b>German – Anna</b> or <b>French – Sophie</b>. Then click <b>Start call</b>. The agent greets the meeting, and what is said appears on the panel. Click <b>End call</b> to hang up.</li>
     <li>To speak yourself, tick <b>Send my voice too</b> (use headphones): the meeting and the agent both hear you. Or switch Meet's microphone back to your own.</li>
     <li>Before you leave, switch Meet's microphone back to your own, so Meet doesn't try to open the agent mic next time.</li>
   </ol>
   <ul class="notes">
     <li>The agent hears the other people in the call, never itself. You hear it on this computer unless you untick <b>Hear the agent</b>.</li>
+    <li>Drag the panel by its top bar to move it.</li>
     <li>A call ends by itself after the agent's time limit. Click <b>Start call</b> again for a new one.</li>
     <li>If the microphone is not in Meet's list, reload the Meet tab and click the bookmark before joining.</li>
   </ul>
@@ -53,7 +54,8 @@
   <h2>Windows app (Zoom, Teams, any desktop app)</h2>
   <p>For apps outside the browser, download <a class="dl" id="exe" href="https://github.com/geekofycoder/win_tunnel/releases/latest/download/win_tunnel.exe">win_tunnel.exe</a>. It is one file.</p>
   <ol>
-    <li>Talk to the agent yourself: double-click it. Use headphones.</li>
+    <li>Talk to the agent yourself: double-click it, then press <b>1</b> (Filipino), <b>2</b> (German) or <b>3</b> (French). Use headphones.
+      From a terminal, <code>win_tunnel.exe --lang de</code> skips the question (<code>fil</code>, <code>de</code> or <code>fr</code>).</li>
     <li>Put the agent in a call: install the free <b>VB-Audio Virtual Cable</b> once, run <code>win_tunnel.exe --meeting</code>, then in the app set
       <b>Microphone = CABLE Output</b> and <b>Speaker = your headphones</b>.</li>
   </ol>

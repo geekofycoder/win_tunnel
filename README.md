@@ -1,12 +1,12 @@
 # win_tunnel
 
-Talk to **Maria**, an AI voice agent who speaks Filipino/Taglish, from your laptop or inside a
+Talk to an AI voice agent that speaks **Filipino (Maria)**, **German (Anna)** or **French (Sophie)**, from your laptop or inside a
 Zoom/Meet/Teams call. It is one file, with no install and no account. Calls end on their own
 after about 1 minute.
 
 **Google Meet, any computer:** use the bookmark at **https://geekofycoder.github.io/win_tunnel/**: nothing to
 install. It adds an "AI agent (win_tunnel)" microphone to Meet; pick it, click **Start call**, and the agent talks with
-the people in the call. The rest of this file is the Windows app, for Zoom, Teams and other desktop apps.
+the people in the call. Pick the agent from the dropdown on the panel, and drag the panel by its top bar to move it. The rest of this file is the Windows app, for Zoom, Teams and other desktop apps.
 
 **Windows app:** download `win_tunnel.exe` from the
 [latest release](https://github.com/geekofycoder/win_tunnel/releases/latest).
@@ -14,14 +14,14 @@ the people in the call. The rest of this file is the Windows app, for Zoom, Team
 Needs Windows 10 or 11. The first time you run it, Windows may show **"Windows protected your
 PC"**, because the file is not signed: click **More info → Run anyway**.
 
-## Talk to Maria on your laptop
+## Talk to an agent on your laptop
 
-1. Put on headphones. Without them, Maria hears herself and stops mid-sentence.
-2. Double-click `win_tunnel.exe` (or run it in a terminal).
-3. Speak when it says **"Start talking."** What you say and what Maria says appear as text.
+1. Put on headphones. Without them, the agent hears itself and stops mid-sentence.
+2. Double-click `win_tunnel.exe` (or run it in a terminal). Press **1** (Filipino), **2** (German) or **3** (French), then Enter.
+3. Speak when it says **"Start talking."** What you say and what the agent says appear as text.
 4. Press **Ctrl+C** to hang up.
 
-## Put Maria into a meeting (Windows)
+## Put the agent into a meeting (Windows)
 
 One-time setup: install **VB-Audio Virtual Cable** (free, vb-audio.com/Cable), then reboot if
 it asks.
@@ -30,10 +30,10 @@ it asks.
 2. In Zoom/Meet/Teams, set the audio:
    - **Microphone:** `CABLE Output (VB-Audio Virtual Cable)`
    - **Speaker:** your headphones (the device win_tunnel says it "listens to")
-3. Other people in the meeting talk, and Maria answers them.
+3. Other people in the meeting talk, and the agent answers them.
 
 Notes:
-- You will **not** hear Maria on your own machine. The others hear her. Use a second device
+- You will **not** hear the agent on your own machine. The others hear it. Use a second device
   to check.
 - Your own voice does not reach the meeting while the microphone is set to the cable.
 - If win_tunnel listens to the wrong device, run `win_tunnel.exe --list-devices`, then
@@ -42,12 +42,13 @@ Notes:
 ## All options
 
 ```
-win_tunnel                       talk on this laptop (default mic + speakers)
+win_tunnel                       talk on this laptop (default mic + speakers); asks 1/2/3 for the language
+win_tunnel --lang de             skip the question: fil (Maria), de (Anna) or fr (Sophie)
 win_tunnel --mic "USB" --speaker "Headphones"
-win_tunnel --meeting             Maria in a meeting via the virtual cable
+win_tunnel --meeting             the agent in a meeting via the virtual cable
 win_tunnel --meeting --cable "CABLE Input" --capture "Headphones"
 win_tunnel --list-devices        show device names
-win_tunnel --agent <id>          use another (public) ElevenLabs agent
+win_tunnel --agent <id>          use another (public) ElevenLabs agent (instead of --lang)
 ```
 
 Device names match on any part of the name, ignoring case.

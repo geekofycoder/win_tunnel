@@ -14,6 +14,14 @@
   const GROUP_ID = 'wintunnel';
   const LABEL = 'AI agent (win_tunnel)';
   const AGENT_KEY = 'wintunnel:agent';
+  const POS_KEY = 'wintunnel:pos'; // where the user dragged the panel
+  const OTHER = '__other'; // dropdown value for "Other agent id…"
+  // All three are public clinic-info callers with a 60 s call cap. The first is the default.
+  const AGENTS = [
+    { id: DEFAULT_AGENT, label: 'Filipino – Maria' },
+    { id: 'agent_0801m9zxyf9fe9jtbw8jh1rmt39y', label: 'German – Anna' },
+    { id: 'agent_0401m9zxymg3fm2tvt9ew633kq5a', label: 'French – Sophie' },
+  ];
 
   // ---------- audio graph ----------
   // Created at once (a suspended context still gives Meet a live, silent track); resumed by the Start click.
@@ -234,11 +242,15 @@
     render();
   }
 
+  let starting = false; // true while the first click is still waiting for the audio engine
   async function start() {
+    if (call || starting) return;
+    starting = true;
+    try { await ctx.resume(); } finally { starting = false; }
     if (call) return;
-    await ctx.resume();
-    const agent = (ui.agent.value || DEFAULT_AGENT).trim();
+    const agent = agentId();
     localStorage.setItem(AGENT_KEY, agent);
+    log.length = 0; // each call starts with its own transcript, so two agents never share one
     const ws = new WebSocket('wss://api.elevenlabs.io/v1/convai/conversation?agent_id=' + encodeURIComponent(agent));
     const c = { ws, inFmt: null, outFmt: null, up: null, playAt: 0, playing: new Set(), cutId: -1, started: 0, ended: false };
     call = c;
@@ -275,7 +287,7 @@
         case 'ping': ws.send(JSON.stringify({ type: 'pong', event_id: m.ping_event && m.ping_event.event_id })); break;
       }
     };
-    ws.onerror = () => { status = 'Could not reach the agent'; render(); };
+    ws.onerror = () => { if (call !== c) return; status = 'Could not reach the agent'; render(); };
     ws.onclose = (ev) => {
       if (call !== c) return;
       c.ended = true;
@@ -331,7 +343,10 @@
   background: #1f2023; color: #e8eaed; font: 14px/1.4 'Google Sans', Roboto, system-ui, sans-serif;
   box-shadow: 0 6px 24px rgba(0,0,0,.4); }
 .p[hidden] { display: none; }
-.head { display: flex; align-items: center; justify-content: space-between; font-weight: 500; }
+.head { display: flex; align-items: center; justify-content: space-between; font-weight: 500; cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
+.head.dragging { cursor: grabbing; }
+.title { display: flex; align-items: center; gap: 8px; }
+.grip { width: 10px; height: 15px; opacity: .8; background: radial-gradient(circle, #9aa0a6 1.3px, transparent 1.6px) 0 0 / 5px 5px; }
 .x { all: unset; cursor: pointer; padding: 2px 8px; border-radius: 8px; color: #9aa0a6; }
 .x:hover { background: #393b40; color: #e8eaed; }
 .step { display: flex; gap: 8px; align-items: flex-start; color: #bdc1c6; font-size: 13px; }
@@ -341,10 +356,18 @@
 label { display: flex; gap: 8px; align-items: center; font-size: 13px; color: #bdc1c6; cursor: pointer; }
 input[type=text] { width: 100%; box-sizing: border-box; padding: 6px 8px; border-radius: 8px; border: 1px solid #3c4043;
   background: #2b2c30; color: #e8eaed; font: 12px ui-monospace, Menlo, monospace; }
-.go { all: unset; text-align: center; cursor: pointer; padding: 9px 0; border-radius: 8px; background: #8ab4f8; color: #202124; font-weight: 500;
-  transition: transform .14s ease-out; }
+.field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: #bdc1c6; }
+select { width: 100%; box-sizing: border-box; padding: 7px 8px; border-radius: 8px; border: 1px solid #3c4043;
+  background: #2b2c30; color: #e8eaed; font: 13px/1.2 'Google Sans', Roboto, system-ui, sans-serif; cursor: pointer; }
+select:disabled, input[type=text]:disabled { opacity: .55; cursor: not-allowed; }
+input[hidden] { display: none; }
+.btns { display: flex; gap: 8px; }
+.go { all: unset; flex: 1; text-align: center; cursor: pointer; padding: 9px 0; border-radius: 8px; background: #8ab4f8; color: #202124; font-weight: 500;
+  transition: transform .14s ease-out, opacity .14s ease-out; }
 .go.stop { background: #f28b82; }
-.go:active { transform: scale(.97); }
+.go:active:not([disabled]) { transform: scale(.97); }
+.go[disabled] { opacity: .4; cursor: not-allowed; }
+.go:focus-visible, .x:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 2px; }
 .status { font-size: 13px; color: #9aa0a6; min-height: 18px; }
 .log { overflow-y: auto; overscroll-behavior: contain; max-height: 220px; font-size: 13px; display: flex; flex-direction: column; gap: 4px; }
 .log div b { font-weight: 500; color: #8ab4f8; }
@@ -357,28 +380,82 @@ summary { cursor: pointer; }
   const ui = {};
   ui.dot = el('span', { class: 'dot' });
   ui.stepText = el('span');
-  ui.agent = el('input', { type: 'text', value: localStorage.getItem(AGENT_KEY) || DEFAULT_AGENT, spellcheck: false, ariaLabel: 'Agent id' });
+  ui.agent = el('select', { id: 'agent', ariaLabel: 'Agent' }, [
+    ...AGENTS.map((a) => el('option', { value: a.id, text: a.label })),
+    el('option', { value: OTHER, text: 'Other agent id…' }),
+  ]);
+  ui.custom = el('input', { type: 'text', placeholder: 'agent_…', spellcheck: false, ariaLabel: 'Agent id', hidden: true });
+  {
+    const saved = (localStorage.getItem(AGENT_KEY) || '').trim();
+    if (!saved || AGENTS.some((a) => a.id === saved)) ui.agent.value = saved || DEFAULT_AGENT;
+    else { ui.agent.value = OTHER; ui.custom.value = saved; ui.custom.hidden = false; }
+  }
+  const agentId = () => ((ui.agent.value === OTHER ? ui.custom.value : ui.agent.value) || DEFAULT_AGENT).trim();
   ui.hear = el('input', { type: 'checkbox', checked: true });
   ui.mine = el('input', { type: 'checkbox', checked: false });
-  ui.go = el('button', { class: 'go', type: 'button' });
+  ui.go = el('button', { class: 'go', type: 'button', text: 'Start call' });
+  ui.stop = el('button', { class: 'go stop', type: 'button', text: 'End call', disabled: true });
   ui.status = el('div', { class: 'status', role: 'status' });
   ui.status.setAttribute('aria-live', 'polite');
   ui.log = el('div', { class: 'log' });
   ui.close = el('button', { class: 'x', type: 'button', text: '×', title: 'Hide (click the bookmark to bring it back)' });
+  ui.head = el('div', { class: 'head', title: 'Drag to move' }, [el('span', { class: 'title' }, [el('span', { class: 'grip' }), 'win_tunnel']), ui.close]);
   ui.panel = el('div', { class: 'p' }, [
-    el('div', { class: 'head' }, [el('span', { text: 'win_tunnel' }), ui.close]),
+    ui.head,
     el('div', { class: 'step' }, [ui.dot, ui.stepText]),
+    el('div', { class: 'field' }, [el('label', { htmlFor: 'agent', text: 'Agent' }), ui.agent, ui.custom]),
     el('label', {}, [ui.hear, 'Hear the agent on this computer']),
     el('label', {}, [ui.mine, 'Send my voice too (use headphones)']),
-    ui.go,
+    el('div', { class: 'btns' }, [ui.go, ui.stop]),
     ui.status,
     ui.log,
-    el('details', {}, [el('summary', { text: 'Agent' }), ui.agent]),
   ]);
   root.append(style, ui.panel);
 
   ui.close.onclick = () => { ui.panel.hidden = true; };
-  ui.go.onclick = () => (call ? end() : start());
+  ui.go.onclick = () => start();
+  ui.stop.onclick = () => end();
+  ui.agent.onchange = () => {
+    ui.custom.hidden = ui.agent.value !== OTHER;
+    if (ui.agent.value !== OTHER) localStorage.setItem(AGENT_KEY, ui.agent.value);
+    else ui.custom.focus();
+  };
+
+  // Move the panel by its header. Position is kept inside the window and remembered.
+  const EDGE = 8;
+  let pos = null; // { x, y } once the panel has been placed by the user
+  let drag = null;
+  function place(x, y) {
+    const w = ui.panel.offsetWidth, h = ui.panel.offsetHeight;
+    x = Math.min(Math.max(EDGE, x), Math.max(EDGE, window.innerWidth - w - EDGE));
+    y = Math.min(Math.max(EDGE, y), Math.max(EDGE, window.innerHeight - h - EDGE));
+    pos = { x, y };
+    ui.panel.style.left = x + 'px';
+    ui.panel.style.top = y + 'px';
+    ui.panel.style.bottom = 'auto';
+  }
+  ui.head.addEventListener('pointerdown', (e) => {
+    if (drag || e.target.closest('.x') || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    const r = ui.panel.getBoundingClientRect();
+    drag = { id: e.pointerId, dx: e.clientX - r.left, dy: e.clientY - r.top };
+    ui.head.setPointerCapture(e.pointerId);
+    ui.head.classList.add('dragging');
+    e.preventDefault();
+  });
+  ui.head.addEventListener('pointermove', (e) => {
+    if (drag && e.pointerId === drag.id) place(e.clientX - drag.dx, e.clientY - drag.dy);
+  });
+  const endDrag = (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    drag = null;
+    ui.head.classList.remove('dragging');
+    try { localStorage.setItem(POS_KEY, JSON.stringify(pos)); } catch { /* storage blocked */ }
+  };
+  ui.head.addEventListener('pointerup', endDrag);
+  ui.head.addEventListener('pointercancel', endDrag);
+  window.addEventListener('resize', () => { if (pos) place(pos.x, pos.y); });
+  // Keep Meet from reacting to clicks on the panel (it closes its own popups on outside clicks).
+  for (const t of ['pointerdown', 'mousedown', 'touchstart', 'click']) ui.panel.addEventListener(t, (e) => e.stopPropagation());
   ui.hear.onchange = () => { monitor.gain.value = ui.hear.checked ? 1 : 0; };
   ui.mine.onchange = () => setMyVoice(ui.mine.checked);
   for (const t of ['keydown', 'keyup', 'keypress']) ui.panel.addEventListener(t, (e) => e.stopPropagation());
@@ -391,8 +468,10 @@ summary { cursor: pointer; }
     ui.stepText.replaceChildren();
     if (live) ui.stepText.append('Meet is using the ', el('b', { text: 'AI agent' }), ' microphone.');
     else ui.stepText.append('In Meet: ', el('b', { text: 'Settings → Audio → Microphone' }), ' → ', el('b', { text: LABEL }));
-    ui.go.textContent = call ? 'End call' : 'Start call';
-    ui.go.classList.toggle('stop', !!call);
+    ui.go.disabled = !!call;
+    ui.stop.disabled = !call;
+    ui.agent.disabled = !!call;
+    ui.custom.disabled = !!call;
     let s = status;
     if (call && call.started) {
       const secs = Math.floor((Date.now() - call.started) / 1000);
@@ -407,6 +486,10 @@ summary { cursor: pointer; }
   }
 
   document.documentElement.append(host);
+  try {
+    const saved = JSON.parse(localStorage.getItem(POS_KEY) || 'null');
+    if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) place(saved.x, saved.y);
+  } catch { /* no saved position */ }
   scanEars();
   render();
 
