@@ -1,7 +1,7 @@
 // win_tunnel for Google Meet. The bookmark loads this file into the Meet tab.
 //
 // It adds a microphone called "AI agent (win_tunnel)" to Meet's list. When Meet uses it, everyone in the call
-// hears the agent. The agent hears the call through the <audio> elements Meet plays the other people on, so it
+// hears the agent. The agent hears the call's incoming audio (Meet's call connections and the streams it plays), so it
 // never hears itself, and the host can listen to it here without an echo.
 //
 // No key: the agent is public and joined by its id. No innerHTML anywhere (Meet enforces Trusted Types).
@@ -98,27 +98,63 @@
   // Tell Meet the device list changed so it shows the new microphone.
   try { navigator.mediaDevices.dispatchEvent(new Event('devicechange')); } catch { /* ignore */ }
 
-  // ---------- ears: the other people, from Meet's own <audio> elements ----------
+  // ---------- ears: the other people in the call ----------
+  // Meet's incoming audio is found three ways, so it works however Meet plays it and even when the bookmark is clicked
+  // mid-call: (1) Meet's call connections (RTCPeerConnection), caught the next time Meet calls one of their methods (it
+  // asks for statistics every second or so); (2) media elements Meet hands a stream to from now on, attached to the page or
+  // not; (3) <audio>/<video> elements already on the page.
   const ears = ctx.createGain();
   myMic.connect(ears);
-  const heard = new Map(); // track id -> source node
+  const heard = new Map(); // track id -> { node, keep, track }
+  const pcs = new Set();
+  const streams = new Set();
+  const P = RTCPeerConnection.prototype;
+  for (const name of ['getStats', 'getReceivers', 'getTransceivers', 'getSenders', 'addIceCandidate', 'setRemoteDescription', 'setLocalDescription', 'createOffer', 'createAnswer', 'addTrack', 'addTransceiver']) {
+    const orig = P[name];
+    if (typeof orig !== 'function') continue;
+    P[name] = function (...args) { if (this.connectionState !== 'closed') pcs.add(this); return orig.apply(this, args); };
+  }
+  const srcDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'srcObject');
+  Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', {
+    ...srcDesc,
+    set(v) { if (v instanceof MediaStream) streams.add(v); srcDesc.set.call(this, v); },
+  });
+  const origPlay = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function (...args) {
+    const so = srcDesc.get.call(this);
+    if (so instanceof MediaStream) streams.add(so);
+    return origPlay.apply(this, args);
+  };
+
+  function listen(t) {
+    if (!t || t.kind !== 'audio' || heard.has(t.id) || t.readyState !== 'live' || handedOut.has(t)) return;
+    try {
+      const stream = new MediaStream([t]);
+      // Chrome only lets Web Audio read a call's incoming track while a media element plays it: keep a silent one.
+      const keep = new Audio();
+      keep.muted = true;
+      srcDesc.set.call(keep, stream);
+      origPlay.call(keep).catch(() => {});
+      const node = ctx.createMediaStreamSource(stream);
+      node.connect(ears);
+      heard.set(t.id, { node, keep, track: t });
+    } catch { /* not readable */ }
+  }
   function scanEars() {
-    for (const el of document.querySelectorAll('audio, video')) {
-      const s = el.srcObject;
-      if (!(s instanceof MediaStream)) continue;
-      for (const t of s.getAudioTracks()) {
-        if (heard.has(t.id) || t.readyState !== 'live' || handedOut.has(t)) continue;
-        try {
-          const node = ctx.createMediaStreamSource(new MediaStream([t]));
-          node.connect(ears);
-          heard.set(t.id, node);
-          t.addEventListener('ended', () => { node.disconnect(); heard.delete(t.id); render(); });
-        } catch { /* not ours to read */ }
-      }
+    for (const pc of pcs) {
+      if (pc.connectionState === 'closed') { pcs.delete(pc); continue; }
+      try { for (const r of pc.getReceivers()) listen(r.track); } catch { /* ignore */ }
     }
-    for (const [id, node] of heard) {
-      const t = node.mediaStream.getAudioTracks()[0];
-      if (!t || t.readyState !== 'live') { node.disconnect(); heard.delete(id); }
+    for (const st of streams) {
+      if (!st.active) { streams.delete(st); continue; }
+      st.getAudioTracks().forEach(listen);
+    }
+    for (const el of document.querySelectorAll('audio, video')) {
+      const so = srcDesc.get.call(el);
+      if (so instanceof MediaStream) so.getAudioTracks().forEach(listen);
+    }
+    for (const [id, h] of heard) {
+      if (h.track.readyState !== 'live') { h.node.disconnect(); srcDesc.set.call(h.keep, null); heard.delete(id); }
     }
   }
   setInterval(() => { scanEars(); render(); }, 1000);
@@ -353,6 +389,7 @@
 .step b { color: #e8eaed; font-weight: 500; }
 .dot { flex: none; width: 8px; height: 8px; margin-top: 6px; border-radius: 50%; background: #5f6368; }
 .dot.ok { background: #81c995; }
+.step.warn { color: #fdd663; }
 label { display: flex; gap: 8px; align-items: center; font-size: 13px; color: #bdc1c6; cursor: pointer; }
 input[type=text] { width: 100%; box-sizing: border-box; padding: 6px 8px; border-radius: 8px; border: 1px solid #3c4043;
   background: #2b2c30; color: #e8eaed; font: 12px ui-monospace, Menlo, monospace; }
@@ -395,6 +432,7 @@ summary { cursor: pointer; }
   ui.mine = el('input', { type: 'checkbox', checked: false });
   ui.go = el('button', { class: 'go', type: 'button', text: 'Start call' });
   ui.stop = el('button', { class: 'go stop', type: 'button', text: 'End call', disabled: true });
+  ui.ears = el('div', { class: 'step' });
   ui.status = el('div', { class: 'status', role: 'status' });
   ui.status.setAttribute('aria-live', 'polite');
   ui.log = el('div', { class: 'log' });
@@ -403,6 +441,7 @@ summary { cursor: pointer; }
   ui.panel = el('div', { class: 'p' }, [
     ui.head,
     el('div', { class: 'step' }, [ui.dot, ui.stepText]),
+    ui.ears,
     el('div', { class: 'field' }, [el('label', { htmlFor: 'agent', text: 'Agent' }), ui.agent, ui.custom]),
     el('label', {}, [ui.hear, 'Hear the agent on this computer']),
     el('label', {}, [ui.mine, 'Send my voice too (use headphones)']),
@@ -468,6 +507,8 @@ summary { cursor: pointer; }
     ui.stepText.replaceChildren();
     if (live) ui.stepText.append('Meet is using the ', el('b', { text: 'AI agent' }), ' microphone.');
     else ui.stepText.append('In Meet: ', el('b', { text: 'Settings → Audio → Microphone' }), ' → ', el('b', { text: LABEL }));
+    ui.ears.textContent = heard.size ? 'The agent can hear the call (' + heard.size + (heard.size === 1 ? ' audio stream).' : ' audio streams).') : 'The agent cannot hear anyone in the call yet.';
+    ui.ears.className = 'step' + (heard.size ? '' : ' warn');
     ui.go.disabled = !!call;
     ui.stop.disabled = !call;
     ui.agent.disabled = !!call;
@@ -475,7 +516,7 @@ summary { cursor: pointer; }
     let s = status;
     if (call && call.started) {
       const secs = Math.floor((Date.now() - call.started) / 1000);
-      s = 'In the call · ' + Math.floor(secs / 60) + ':' + String(secs % 60).padStart(2, '0') + ' · hearing ' + heard.size + (heard.size === 1 ? ' stream' : ' streams');
+      s = 'In the call · ' + Math.floor(secs / 60) + ':' + String(secs % 60).padStart(2, '0');
     }
     ui.status.textContent = s;
     if (log.length !== lastLog || log.length === 60) {
