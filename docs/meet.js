@@ -198,7 +198,7 @@
       if (h.track.readyState !== 'live') { h.node.disconnect(); srcDesc.set.call(h.keep, null); heard.delete(id); }
     }
   }
-  setInterval(() => { scanEars(); if (PHONE) phoneTick(); render(); }, 1000);
+  setInterval(() => { if (PHONE) swapSenders(); scanEars(); if (PHONE) phoneTick(); render(); }, 1000);
 
   // ---------- phone mode: the call's line ----------
   // Phone apps may open the microphone once at load and reuse it, so asking for the mic is not enough: every audio sender of
@@ -208,7 +208,8 @@
   const onLine = new Map(); // RTCPeerConnection -> agent tracks put on its senders
   const answeredPc = new WeakSet();
   const answeredTrack = new Set();
-  let autoCall = false; // the running call was started by phoneTick
+  let autoCall = false; // the running call belongs to a phone call: it ends when that call ends
+  let callHeard = false; // the agent has heard the caller during this call
   let lostTicks = 0;
   let swaps = 0;
   if (PHONE && window.RTCPeerConnection) {
@@ -225,6 +226,8 @@
         pcs.delete(pc);
         continue;
       }
+      // The caller's audio, read straight from the connection, however the app plays it.
+      try { pc.getReceivers().forEach(seeReceiver); } catch { /* ignore */ }
       let senders = [];
       try { senders = pc.getSenders(); } catch { continue; }
       for (const s of senders) {
@@ -241,23 +244,28 @@
   const lineLive = () => [...pcs].some((pc) => {
     try { return isConnected(pc) && pc.getSenders().some((s) => s.track && handedOut.has(s.track) && s.track.readyState === 'live'); } catch { return false; }
   });
+  // Tie the agent call to the phone call(s) connected now: they are answered, and their end ends it.
+  function claimLine(conn) {
+    conn.forEach((pc) => answeredPc.add(pc));
+    for (const h of heard.values()) answeredTrack.add(h.track.id);
+    autoCall = true;
+    callHeard = false;
+    lostTicks = 0;
+  }
   function phoneTick() {
-    swapSenders();
     const conn = [...pcs].filter(isConnected);
     if (!call && !starting) {
       if (!ui.auto.checked) return;
       const fresh = [...heard.values()].filter((h) => !answeredTrack.has(h.track.id));
       const newPc = conn.filter((pc) => !answeredPc.has(pc));
       if (fresh.length && (pcs.size ? newPc.length : true)) {
-        conn.forEach((pc) => answeredPc.add(pc));
-        for (const h of heard.values()) answeredTrack.add(h.track.id);
-        autoCall = true;
-        lostTicks = 0;
+        claimLine(conn);
         start();
       }
     } else if (call && autoCall) {
-      // The caller hung up: no live incoming audio, or no connected line for 3 s.
-      lostTicks = heard.size === 0 || (pcs.size && !conn.length) ? lostTicks + 1 : 0;
+      // The caller hung up: no connected line, or the caller's audio is gone, for 3 s.
+      if (heard.size) callHeard = true;
+      lostTicks = (pcs.size && !conn.length) || (callHeard && heard.size === 0) ? lostTicks + 1 : 0;
       if (lostTicks >= 3) end('The call ended');
     }
   }
@@ -554,7 +562,7 @@ summary { cursor: pointer; }
     el('div', { class: 'step' }, [ui.dot, ui.stepText]),
     ui.ears,
     el('div', { class: 'field' }, [el('label', { htmlFor: 'agent', text: 'Agent' }), ui.agent, ui.custom]),
-    ...(PHONE ? [el('label', { title: 'The agent starts talking when a call connects and stops when it ends. Off: use Start call and End call.' }, [ui.auto, 'Answer each call by itself'])] : []),
+    ...(PHONE ? [el('label', { title: 'For incoming calls: the agent starts when a call connects and stops when it ends. For calls you place, untick this and click Start call when the person says hello.' }, [ui.auto, 'Answer each call by itself'])] : []),
     el('label', {}, [ui.hear, 'Hear the agent on this computer']),
     el('label', {}, [ui.mine, 'Send my voice too (use headphones)']),
     el('label', { title: 'Off: the agent hears nothing while it talks, so it never hears itself. On: people can talk over it, but everyone must use headphones.' }, [ui.barge, 'Let people interrupt the agent']),
@@ -565,7 +573,12 @@ summary { cursor: pointer; }
   root.append(style, ui.panel);
 
   ui.close.onclick = () => { ui.panel.hidden = true; };
-  ui.go.onclick = () => { autoCall = false; start(); };
+  ui.go.onclick = () => {
+    // Phone mode with a call on the line (e.g. a call you placed): the agent stops when that call ends.
+    const conn = PHONE ? [...pcs].filter(isConnected) : [];
+    if (conn.length) claimLine(conn); else autoCall = false;
+    start();
+  };
   ui.stop.onclick = () => end();
   ui.agent.onchange = () => {
     ui.custom.hidden = ui.agent.value !== OTHER;
