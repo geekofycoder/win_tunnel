@@ -21,6 +21,7 @@
     { id: DEFAULT_AGENT, label: 'Filipino – Maria' },
     { id: 'agent_0801m9zxyf9fe9jtbw8jh1rmt39y', label: 'German – Anna' },
     { id: 'agent_0401m9zxymg3fm2tvt9ew633kq5a', label: 'French – Sophie' },
+    { id: 'agent_6501ma1a6knzfn4bzhd7shpsthxw', label: 'Hindi – Priya' },
   ];
 
   // ---------- audio graph ----------

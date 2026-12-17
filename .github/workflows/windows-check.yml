@@ -1,0 +1,93 @@
+# Runs a release's win_tunnel.exe on a real Windows machine before it is published.
+# Start it from the Actions tab (or `gh workflow run windows-check.yml -f tag=v0.3.0`). It tests the exact file users
+# download. The runner has no sound card, so it checks start-up, error handling, Defender and live calls (text only);
+# microphone, speakers and the virtual cable can only be checked on a real PC.
+name: Windows check
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag whose win_tunnel.exe to test (a draft is fine)
+        required: true
+      live:
+        description: Also make one short call per language (about 1 agent minute each)
+        type: boolean
+        default: true
+
+permissions:
+  contents: write # read a draft release's asset
+
+jobs:
+  exe:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Download the release's win_tunnel.exe
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "${{ inputs.tag }}" --repo "${{ github.repository }}" --pattern win_tunnel.exe --dir exe
+          Get-Item exe\win_tunnel.exe | Format-List Name, Length
+          (Get-FileHash exe\win_tunnel.exe -Algorithm SHA256).Hash
+
+      - name: Starts, with the right version and languages
+        run: |
+          $out = & .\exe\win_tunnel.exe --version 2>&1 | Out-String
+          Write-Output $out
+          if ($LASTEXITCODE -ne 0) { throw "--version failed ($LASTEXITCODE)" }
+          $want = "${{ inputs.tag }}".TrimStart('v')
+          if ($out -notmatch [regex]::Escape($want)) { throw "version is not $want" }
+          $help = & .\exe\win_tunnel.exe --help 2>&1 | Out-String
+          Write-Output $help
+          foreach ($w in 'Filipino', 'German', 'French', 'Hindi', '--meeting', '--interrupt') {
+            if ($help -notmatch [regex]::Escape($w)) { throw "--help does not mention $w" }
+          }
+
+      - name: No sound card - clear message, no crash
+        run: |
+          # --list-devices, and a plain start (as a double-click would do) on a machine without audio devices.
+          '' | Set-Content empty.txt
+          foreach ($case in @(@('--list-devices'), @('--lang', 'hi'), @('--meeting'))) {
+            $name = ($case -join '_') -replace '[^a-z_]', ''
+            $p = Start-Process .\exe\win_tunnel.exe -ArgumentList $case -NoNewWindow -PassThru `
+                   -RedirectStandardInput empty.txt -RedirectStandardOutput "o_$name.txt" -RedirectStandardError "e_$name.txt"
+            if (-not $p.WaitForExit(30000)) { $p.Kill(); throw "$case hung (did not exit in 30 s)" }
+            $text = (Get-Content "o_$name.txt", "e_$name.txt" -Raw -Encoding utf8) -join "`n"
+            Write-Output "== win_tunnel $case -> exit $($p.ExitCode)"; Write-Output $text
+            if ($text -match 'panicked|RUST_BACKTRACE') { throw "$case crashed" }
+            if ($p.ExitCode -ne 0 -and $text -notmatch 'Error:') { throw "$case failed without a message" }
+          }
+
+      - name: Windows Defender scan
+        continue-on-error: true
+        run: |
+          $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
+          if (Test-Path $mp) { & $mp -Scan -ScanType 3 -File "$PWD\exe\win_tunnel.exe" -DisableRemediation; Write-Output "exit $LASTEXITCODE (0 = no threat found)" }
+          else { Write-Output "Defender command line not found on this runner" }
+
+      - name: Live call per language (text only)
+        if: ${{ inputs.live }}
+        run: |
+          # --say sends one typed message instead of audio. Each call runs until the agent's 60 s cap.
+          '' | Set-Content empty.txt
+          $msgs = @{ fil = 'Hello po, Sunshine Clinic po ito.'; de = 'Guten Tag, hier ist die Praxis Sonnenschein.'; fr = 'Bonjour, ici le cabinet Soleil.'; hi = 'नमस्ते, यह सनशाइन क्लिनिक है।' }
+          $procs = @{}
+          foreach ($l in $msgs.Keys) {
+            $procs[$l] = Start-Process .\exe\win_tunnel.exe -ArgumentList @('--lang', $l, '--say', "`"$($msgs[$l])`"") -NoNewWindow -PassThru `
+                           -RedirectStandardInput empty.txt -RedirectStandardOutput "call_$l.txt" -RedirectStandardError "callerr_$l.txt"
+          }
+          $failed = @()
+          foreach ($l in $procs.Keys) {
+            $p = $procs[$l]
+            if (-not $p.WaitForExit(110000)) { $p.Kill(); $failed += "$l (hung)" }
+            $text = (Get-Content "call_$l.txt", "callerr_$l.txt" -Raw -Encoding utf8) -join "`n"
+            Write-Output "== $l -> exit $($p.ExitCode)"; Write-Output $text
+            if ($text -match 'panicked') { $failed += "$l (crashed)" }
+            elseif ($text -notmatch 'Connected') { $failed += "$l (did not connect)" }
+            elseif (($text -split "`n" | Where-Object { $_ -match '^\S+:\s+\S' -and $_ -notmatch '^(You|Error|Connected)' }).Count -lt 1) { $failed += "$l (agent did not answer)" }
+          }
+          if ($failed) { throw "Failed: $($failed -join ', ')" }

@@ -23,10 +23,11 @@ use tokio_tungstenite::tungstenite::Message;
 use resample::Resampler;
 
 /// The demo agents (all public, 60 s call cap): (--lang code, agent id, name, menu label). The first is the default.
-const AGENTS: [(&str, &str, &str, &str); 3] = [
+const AGENTS: [(&str, &str, &str, &str); 4] = [
     ("fil", "agent_7601m9wg1t3aeggrx748cgrxvyyk", "Maria", "Filipino - Maria"),
     ("de", "agent_0801m9zxyf9fe9jtbw8jh1rmt39y", "Anna", "German - Anna"),
     ("fr", "agent_0401m9zxymg3fm2tvt9ew633kq5a", "Sophie", "French - Sophie"),
+    ("hi", "agent_6501ma1a6knzfn4bzhd7shpsthxw", "Priya", "Hindi - Priya"),
 ];
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -37,6 +38,8 @@ enum Lang {
     De,
     #[value(alias = "french")]
     Fr,
+    #[value(alias = "hindi")]
+    Hi,
 }
 
 impl Lang {
@@ -45,12 +48,13 @@ impl Lang {
             Lang::Fil => "fil",
             Lang::De => "de",
             Lang::Fr => "fr",
+            Lang::Hi => "hi",
         }
     }
 }
 
 #[derive(Parser)]
-#[command(version, about = "Talk to a voice agent (Filipino, German or French), standalone or inside a meeting")]
+#[command(version, about = "Talk to a voice agent (Filipino, German, French or Hindi), standalone or inside a meeting")]
 struct Args {
     /// Put the agent into Zoom/Meet/Teams through a virtual audio cable (Windows only)
     #[arg(long)]
@@ -70,12 +74,16 @@ struct Args {
     /// Standalone: speakers to use (default: system default)
     #[arg(long)]
     speaker: Option<String>,
-    /// Language of the agent: fil (Maria), de (Anna) or fr (Sophie). Without --lang or --agent you are asked.
+    /// Language of the agent: fil (Maria), de (Anna), fr (Sophie) or hi (Priya). Without --lang or --agent you are asked.
     #[arg(long, value_enum, conflicts_with = "agent")]
     lang: Option<Lang>,
     /// Any other public agent id to talk to (instead of --lang)
     #[arg(long)]
     agent: Option<String>,
+    /// Let people talk over the agent. Off by default: while the agent talks (and 0.7 s after) it is
+    /// sent silence, so it never hears itself coming back from a speaker. Turn on only with headphones.
+    #[arg(long)]
+    interrupt: bool,
     /// Debug: no audio devices; send this text as the user's message instead
     #[arg(long, hide = true)]
     say: Option<String>,
@@ -92,18 +100,21 @@ async fn main() {
     }
 }
 
-/// "1", "2", "3" (or empty = the first) -> index into AGENTS.
+/// "1".."N" (or empty = the first) or a language code -> index into AGENTS.
 fn parse_choice(s: &str) -> Option<usize> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "" | "1" => Some(0),
-        "2" => Some(1),
-        "3" => Some(2),
-        other => AGENTS.iter().position(|a| a.0 == other),
+    let s = s.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Some(0);
+    }
+    match s.parse::<usize>() {
+        Ok(n) if (1..=AGENTS.len()).contains(&n) => Some(n - 1),
+        Ok(_) => None,
+        Err(_) => AGENTS.iter().position(|a| a.0 == s),
     }
 }
 
 /// Which agent to call, as (agent id, name). --agent wins, then --lang. With neither, a person at a
-/// terminal picks 1/2/3 (Enter alone = Filipino); a script or --say gets Filipino without a question.
+/// terminal picks a number (Enter alone = Filipino); a script or --say gets Filipino without a question.
 fn choose_agent(args: &Args) -> (String, String) {
     if let Some(id) = &args.agent {
         let name = AGENTS.iter().find(|a| a.1 == id).map_or("Agent", |a| a.2);
@@ -120,7 +131,7 @@ fn choose_agent(args: &Args) -> (String, String) {
             println!("  {}  {}", i + 1, a.3);
         }
         loop {
-            print!("Press 1, 2 or 3, then Enter (Enter alone = 1): ");
+            print!("Press a number from 1 to {}, then Enter (Enter alone = 1): ", AGENTS.len());
             let _ = std::io::stdout().flush();
             let mut line = String::new();
             if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
@@ -129,7 +140,7 @@ fn choose_agent(args: &Args) -> (String, String) {
             if let Some(i) = parse_choice(&line) {
                 return known(i);
             }
-            println!("Please press 1, 2 or 3.");
+            println!("Please press a number from 1 to {}.", AGENTS.len());
         }
     }
     known(0)
@@ -380,6 +391,8 @@ async fn run(args: Args) -> Result<()> {
     let mut buf: Vec<f32> = Vec::new();
     let mut res: Vec<f32> = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
+    // Echo guard: when the agent's voice was last still queued for playback.
+    let mut last_voice = std::time::Instant::now() - Duration::from_secs(10);
     // Audio events up to this id belong to a reply the user interrupted: don't play them.
     let mut cut_id: i64 = -1;
 
@@ -460,6 +473,10 @@ async fn run(args: Args) -> Result<()> {
                 } else {
                     u.process(&buf, &mut res);
                 }
+                if a.spk.occupied_len() > 0 { last_voice = std::time::Instant::now(); }
+                if !args.interrupt && last_voice.elapsed() < Duration::from_millis(700) {
+                    res.iter_mut().for_each(|v| *v = 0.0); // the agent is talking: it hears nothing
+                }
                 let chunk = B64.encode(inp.encode(&res));
                 if tx.send(Message::text(json!({"user_audio_chunk": chunk}).to_string())).await.is_err() { break; }
             }
@@ -509,7 +526,10 @@ mod tests {
         assert_eq!(parse_choice("2"), Some(1));
         assert_eq!(parse_choice("3\n"), Some(2));
         assert_eq!(parse_choice("DE"), Some(1));
-        assert_eq!(parse_choice("4"), None);
+        assert_eq!(parse_choice("4"), Some(3));
+        assert_eq!(parse_choice("hi"), Some(3));
+        assert_eq!(parse_choice("5"), None);
+        assert_eq!(parse_choice("0"), None);
         assert_eq!(parse_choice("german"), None);
     }
 
@@ -519,6 +539,8 @@ mod tests {
         assert_eq!(choose_agent(&args(&["--lang", "de"])).1, "Anna");
         assert_eq!(choose_agent(&args(&["--lang", "fr"])).1, "Sophie");
         assert_eq!(choose_agent(&args(&["--lang", "fil"])).1, "Maria");
+        assert_eq!(choose_agent(&args(&["--lang", "hi"])).1, "Priya");
+        assert_eq!(choose_agent(&args(&["--lang", "hindi"])).1, "Priya");
         assert_eq!(choose_agent(&args(&["--lang", "german"])).1, "Anna");
         // --agent with a known id keeps its name; an unknown id is just "Agent"
         assert_eq!(choose_agent(&args(&["--agent", AGENTS[2].1])).1, "Sophie");

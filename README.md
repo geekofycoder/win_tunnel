@@ -1,6 +1,6 @@
 # win_tunnel
 
-Talk to an AI voice agent that speaks **Filipino (Maria)**, **German (Anna)** or **French (Sophie)**, from your laptop or inside a
+Talk to an AI voice agent that speaks **Filipino (Maria)**, **German (Anna)**, **French (Sophie)** or **Hindi (Priya)**, from your laptop or inside a
 Zoom/Meet/Teams call. It is one file, with no install and no account. Calls end on their own
 after about 1 minute.
 
@@ -17,7 +17,7 @@ PC"**, because the file is not signed: click **More info → Run anyway**.
 ## Talk to an agent on your laptop
 
 1. Put on headphones. Without them, the agent hears itself and stops mid-sentence.
-2. Double-click `win_tunnel.exe` (or run it in a terminal). Press **1** (Filipino), **2** (German) or **3** (French), then Enter.
+2. Double-click `win_tunnel.exe` (or run it in a terminal). Press **1** (Filipino), **2** (German), **3** (French) or **4** (Hindi), then Enter.
 3. Speak when it says **"Start talking."** What you say and what the agent says appear as text.
 4. Press **Ctrl+C** to hang up.
 
@@ -43,7 +43,7 @@ Notes:
 
 ```
 win_tunnel                       talk on this laptop (default mic + speakers); asks 1/2/3 for the language
-win_tunnel --lang de             skip the question: fil (Maria), de (Anna) or fr (Sophie)
+win_tunnel --lang de             skip the question: fil (Maria), de (Anna), fr (Sophie) or hi (Priya)
 win_tunnel --mic "USB" --speaker "Headphones"
 win_tunnel --meeting             the agent in a meeting via the virtual cable
 win_tunnel --meeting --cable "CABLE Input" --capture "Headphones"
