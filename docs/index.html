@@ -27,7 +27,7 @@
 <body>
 <main>
   <h1>win_tunnel</h1>
-  <p class="lead">Put a voice AI agent into a Google Meet call. The people in the call talk, and the agent answers them.</p>
+  <p class="lead">Put a voice AI agent into a Google Meet call or a browser phone call. The people in the call talk, and the agent answers them.</p>
 
   <h2>Google Meet (any computer, nothing to install)</h2>
   <div class="box">
@@ -51,6 +51,20 @@
     <li>Clicked it after joining? The agent may not hear the others. Reload the Meet tab and click the bookmark before you join.</li>
   </ul>
 
+  <h2>Browser phone apps (beta)</h2>
+  <p>The same bookmark lets the agent take phone calls in a phone app that runs in the browser.</p>
+  <ol>
+    <li>Open the phone app in Chrome or Edge and sign in. Before any call, click the <b>win_tunnel</b> bookmark. The panel says <b>Waiting for a call</b>.</li>
+    <li>Pick the agent on the panel. Leave <b>Answer each call by itself</b> ticked.</li>
+    <li>Answer or place a call in the app as usual. When it connects, the agent greets the caller and talks with them. Their words and the agent's appear on the panel.</li>
+    <li>You hear both sides: the caller through the app, the agent through <b>Hear the agent on this computer</b>. Tick <b>Send my voice too</b> to join in (use headphones).</li>
+    <li>When the caller hangs up, the agent stops and waits for the next call. Keep the tab open.</li>
+  </ol>
+  <ul class="notes">
+    <li>While the panel is open, every call on that tab goes to the agent. The app's own mute button does not silence it: use <b>End call</b> on the panel.</li>
+    <li>Reload the tab to turn it off.</li>
+  </ul>
+
   <h2>Windows app (Zoom, Teams, any desktop app)</h2>
   <p>For apps outside the browser, download <a class="dl" id="exe" href="https://github.com/geekofycoder/win_tunnel/releases/latest/download/win_tunnel.exe">win_tunnel.exe</a>. It is one file.</p>
   <ol>
@@ -63,18 +77,18 @@
     Source and details: <a href="https://github.com/geekofycoder/win_tunnel">github.com/geekofycoder/win_tunnel</a>.</p>
 </main>
 <script>
-// The bookmark: on Meet it downloads meet.js from this site and runs it through a Trusted Types policy (Meet requires one);
-// a second click shows the panel again. Anywhere else it says where it works.
+// The bookmark: on any https page it downloads meet.js from this site and runs it through a Trusted Types policy (Meet
+// requires one); meet.js picks Meet mode or phone mode. A second click shows the panel again.
 (function () {
   var site = new URL('./', location.href).href;
   var code = "(function(){var B=" + JSON.stringify(site) + ";" +
     "function note(t){var n=document.createElement('div');n.textContent=t;n.style.cssText='position:fixed;left:50%;top:16px;transform:translateX(-50%);max-width:90vw;padding:10px 14px;border-radius:8px;background:#202124;color:#fff;font:500 14px/1.4 system-ui,sans-serif;z-index:2147483647';document.documentElement.appendChild(n);setTimeout(function(){n.remove()},7000)}" +
-    "if(location.hostname!=='meet.google.com'&&!window.__wintunnelTest){note('win_tunnel works in Google Meet: open your meeting and click this bookmark there.');return}" +
+    "if(!/^https:$/.test(location.protocol)&&!window.__wintunnelTest){note('win_tunnel works on Google Meet or a browser phone app: open it and click this bookmark there.');return}" +
     "if(window.__wintunnel){window.__wintunnel.show();return}" +
     "fetch(B+'meet.js',{cache:'no-store'}).then(function(r){if(!r.ok)throw Error('HTTP '+r.status);return r.text()}).then(function(t){" +
     "var u=URL.createObjectURL(new Blob([t],{type:'text/javascript'}));" +
-    "try{if(window.trustedTypes)u=trustedTypes.createPolicy('wintunnel-loader',{createScriptURL:function(x){return x}}).createScriptURL(u)}catch(e){note('win_tunnel could not start: Meet blocked it.');return}" +
-    "var s=document.createElement('script');s.src=u;s.onerror=function(){note('win_tunnel could not start: Meet blocked it.')};document.head.appendChild(s)" +
+    "try{if(window.trustedTypes)u=trustedTypes.createPolicy('wintunnel-loader',{createScriptURL:function(x){return x}}).createScriptURL(u)}catch(e){note('win_tunnel could not start: this page blocked it.');return}" +
+    "var s=document.createElement('script');s.src=u;s.onerror=function(){note('win_tunnel could not start: this page blocked it.')};document.head.appendChild(s)" +
     "}).catch(function(e){note('win_tunnel could not start ('+e.message+').')})})();";
   var a = document.getElementById('bm');
   a.href = 'javascript:' + encodeURIComponent(code);

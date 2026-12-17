@@ -16,6 +16,9 @@
   const AGENT_KEY = 'wintunnel:agent';
   const POS_KEY = 'wintunnel:pos'; // where the user dragged the panel
   const OTHER = '__other'; // dropdown value for "Other agent id…"
+  // Phone mode, on any page but Meet (e.g. a browser phone app): the agent's voice goes straight onto each call's line
+  // (whatever microphone the app picked), and the agent starts when a call connects and stops when it ends.
+  const PHONE = window.__wintunnelMode ? window.__wintunnelMode === 'phone' : location.hostname !== 'meet.google.com';
   // All three are public clinic-info callers with a 60 s call cap. The first is the default.
   const AGENTS = [
     { id: DEFAULT_AGENT, label: 'Filipino – Maria' },
@@ -85,8 +88,12 @@
     return track;
   }
 
+  const gumLog = []; // microphone requests seen (for troubleshooting)
   md.getUserMedia = async function getUserMedia(constraints) {
-    if (constraints && asksForUs(constraints.audio)) {
+    // In phone mode every microphone request gets the agent: the app needs no setting changed.
+    const ours = !!constraints && (asksForUs(constraints.audio) || (PHONE && !!constraints.audio));
+    if (gumLog.length < 20) gumLog.push({ at: new Date().toISOString().slice(11, 19), audio: !!(constraints && constraints.audio), agent: ours });
+    if (ours) {
       const out = new MediaStream([makeTrack()]);
       if (constraints.video) {
         const v = await origGUM.call(this, { video: constraints.video });
@@ -191,7 +198,69 @@
       if (h.track.readyState !== 'live') { h.node.disconnect(); srcDesc.set.call(h.keep, null); heard.delete(id); }
     }
   }
-  setInterval(() => { scanEars(); render(); }, 1000);
+  setInterval(() => { scanEars(); if (PHONE) phoneTick(); render(); }, 1000);
+
+  // ---------- phone mode: the call's line ----------
+  // Phone apps may open the microphone once at load and reuse it, so asking for the mic is not enough: every audio sender of
+  // the app's connections gets the agent's track instead (replaceTrack). Connections are remembered from any method the
+  // app calls on them; Meet is never touched (it freezes RTCPeerConnection anyway).
+  const pcs = new Set();
+  const onLine = new Map(); // RTCPeerConnection -> agent tracks put on its senders
+  const answeredPc = new WeakSet();
+  const answeredTrack = new Set();
+  let autoCall = false; // the running call was started by phoneTick
+  let lostTicks = 0;
+  let swaps = 0;
+  if (PHONE && window.RTCPeerConnection) {
+    const seePc = (pc) => { if (pc instanceof RTCPeerConnection) pcs.add(pc); };
+    for (const n of ['getStats', 'getSenders', 'getReceivers', 'getTransceivers', 'addTrack', 'addTransceiver', 'setLocalDescription',
+      'setRemoteDescription', 'addIceCandidate', 'createOffer', 'createAnswer', 'restartIce', 'getConfiguration']) hook(RTCPeerConnection.prototype, n, seePc);
+  }
+  const isConnected = (pc) => pc.connectionState === 'connected' || (!pc.connectionState && ['connected', 'completed'].includes(pc.iceConnectionState));
+  function swapSenders() {
+    for (const pc of pcs) {
+      if (pc.connectionState === 'closed' || pc.signalingState === 'closed') {
+        for (const t of onLine.get(pc) || []) t.stop();
+        onLine.delete(pc);
+        pcs.delete(pc);
+        continue;
+      }
+      let senders = [];
+      try { senders = pc.getSenders(); } catch { continue; }
+      for (const s of senders) {
+        const t = s.track;
+        if (!t || t.kind !== 'audio' || handedOut.has(t)) continue;
+        const mine = makeTrack();
+        if (!onLine.has(pc)) onLine.set(pc, []);
+        onLine.get(pc).push(mine);
+        s.replaceTrack(mine).then(() => { swaps++; }, () => { mine.stop(); });
+      }
+    }
+  }
+  // On the line: a connected connection sends one of our tracks (swapped in, or handed out when the app asked for the mic).
+  const lineLive = () => [...pcs].some((pc) => {
+    try { return isConnected(pc) && pc.getSenders().some((s) => s.track && handedOut.has(s.track) && s.track.readyState === 'live'); } catch { return false; }
+  });
+  function phoneTick() {
+    swapSenders();
+    const conn = [...pcs].filter(isConnected);
+    if (!call && !starting) {
+      if (!ui.auto.checked) return;
+      const fresh = [...heard.values()].filter((h) => !answeredTrack.has(h.track.id));
+      const newPc = conn.filter((pc) => !answeredPc.has(pc));
+      if (fresh.length && (pcs.size ? newPc.length : true)) {
+        conn.forEach((pc) => answeredPc.add(pc));
+        for (const h of heard.values()) answeredTrack.add(h.track.id);
+        autoCall = true;
+        lostTicks = 0;
+        start();
+      }
+    } else if (call && autoCall) {
+      // The caller hung up: no live incoming audio, or no connected line for 3 s.
+      lostTicks = heard.size === 0 || (pcs.size && !conn.length) ? lostTicks + 1 : 0;
+      if (lostTicks >= 3) end('The call ended');
+    }
+  }
 
   // ---------- codecs and resampling ----------
   function lowpass(cutoff, rate) {
@@ -373,13 +442,14 @@
     };
   }
 
-  function end() {
+  function end(why) {
     const c = call;
     if (!c) return;
     call = null;
+    autoCall = false;
     stopVoice(c);
     try { c.ws.close(); } catch { /* closed */ }
-    status = 'Hung up';
+    status = why || 'Hung up';
     render();
   }
 
@@ -470,6 +540,7 @@ summary { cursor: pointer; }
   ui.hear = el('input', { type: 'checkbox', checked: true });
   ui.mine = el('input', { type: 'checkbox', checked: false });
   ui.barge = el('input', { type: 'checkbox', checked: false });
+  ui.auto = el('input', { type: 'checkbox', checked: true });
   ui.go = el('button', { class: 'go', type: 'button', text: 'Start call' });
   ui.stop = el('button', { class: 'go stop', type: 'button', text: 'End call', disabled: true });
   ui.ears = el('div', { class: 'step' });
@@ -483,6 +554,7 @@ summary { cursor: pointer; }
     el('div', { class: 'step' }, [ui.dot, ui.stepText]),
     ui.ears,
     el('div', { class: 'field' }, [el('label', { htmlFor: 'agent', text: 'Agent' }), ui.agent, ui.custom]),
+    ...(PHONE ? [el('label', { title: 'The agent starts talking when a call connects and stops when it ends. Off: use Start call and End call.' }, [ui.auto, 'Answer each call by itself'])] : []),
     el('label', {}, [ui.hear, 'Hear the agent on this computer']),
     el('label', {}, [ui.mine, 'Send my voice too (use headphones)']),
     el('label', { title: 'Off: the agent hears nothing while it talks, so it never hears itself. On: people can talk over it, but everyone must use headphones.' }, [ui.barge, 'Let people interrupt the agent']),
@@ -493,7 +565,7 @@ summary { cursor: pointer; }
   root.append(style, ui.panel);
 
   ui.close.onclick = () => { ui.panel.hidden = true; };
-  ui.go.onclick = () => start();
+  ui.go.onclick = () => { autoCall = false; start(); };
   ui.stop.onclick = () => end();
   ui.agent.onchange = () => {
     ui.custom.hidden = ui.agent.value !== OTHER;
@@ -543,13 +615,23 @@ summary { cursor: pointer; }
   let lastLog = -1;
   function render() {
     if (!ui.go) return;
-    const live = [...handedOut].some((t) => t.readyState === 'live');
-    ui.dot.className = 'dot' + (live ? ' ok' : '');
     ui.stepText.replaceChildren();
-    if (live) ui.stepText.append('Meet is using the ', el('b', { text: 'AI agent' }), ' microphone.');
-    else ui.stepText.append('In Meet: ', el('b', { text: 'Settings → Audio → Microphone' }), ' → ', el('b', { text: LABEL }));
-    ui.ears.textContent = heard.size ? 'The agent can hear the call (' + heard.size + (heard.size === 1 ? ' audio stream).' : ' audio streams).') : 'The agent cannot hear anyone yet. If people are already talking, reload this tab and click the bookmark before you join.';
-    ui.ears.className = 'step' + (heard.size ? '' : ' warn');
+    if (PHONE) {
+      const live = lineLive();
+      ui.dot.className = 'dot' + (live ? ' ok' : '');
+      if (live) ui.stepText.append('The agent is on the ', el('b', { text: 'call' }), '.');
+      else ui.stepText.append('Waiting for a call. ', el('b', { text: 'Answer or place it as usual' }), ': the agent takes over the line.');
+      const onCall = [...pcs].some(isConnected);
+      ui.ears.textContent = heard.size ? 'The agent can hear the caller.' : onCall ? 'A call is on but the agent cannot hear it. Reload this page, click the bookmark, then call again.' : 'Keep this tab open while calls come in.';
+      ui.ears.className = 'step' + (onCall && !heard.size ? ' warn' : '');
+    } else {
+      const live = [...handedOut].some((t) => t.readyState === 'live');
+      ui.dot.className = 'dot' + (live ? ' ok' : '');
+      if (live) ui.stepText.append('Meet is using the ', el('b', { text: 'AI agent' }), ' microphone.');
+      else ui.stepText.append('In Meet: ', el('b', { text: 'Settings → Audio → Microphone' }), ' → ', el('b', { text: LABEL }));
+      ui.ears.textContent = heard.size ? 'The agent can hear the call (' + heard.size + (heard.size === 1 ? ' audio stream).' : ' audio streams).') : 'The agent cannot hear anyone yet. If people are already talking, reload this tab and click the bookmark before you join.';
+      ui.ears.className = 'step' + (heard.size ? '' : ' warn');
+    }
     ui.go.disabled = !!call;
     ui.stop.disabled = !call;
     ui.agent.disabled = !!call;
@@ -574,13 +656,17 @@ summary { cursor: pointer; }
   } catch { /* no saved position */ }
   scanEars();
   render();
+  // Phone mode starts calls without a click on the panel: let any click on the page wake the audio engine.
+  if (PHONE) document.addEventListener('pointerdown', () => { ctx.resume().catch(() => {}); }, true);
 
   window.__wintunnel = {
     show() { ui.panel.hidden = false; render(); },
     // what the ears have found (for troubleshooting)
-    debug: () => ({ receivers: receivers.size, streams: streams.size, heard: heard.size,
+    debug: () => ({ mode: PHONE ? 'phone' : 'meet', frames: [...document.querySelectorAll('iframe')].map((f) => { try { return new URL(f.src).origin; } catch { return '(none)'; } }),
+      micRequests: gumLog, connections: [...pcs].map((pc) => ({ state: pc.connectionState, ice: pc.iceConnectionState, swappedIn: (onLine.get(pc) || []).filter((t) => t.readyState === 'live').length, agentSends: (() => { try { return pc.getSenders().filter((s) => s.track && handedOut.has(s.track)).length; } catch { return -1; } })() })), swaps,
+      receivers: receivers.size, streams: streams.size, heard: heard.size,
       candidates: [...streams].flatMap((st) => st.getAudioTracks()).map((t) => ({ kind: t.kind, state: t.readyState, fromCall: remote.has(t), local: isLocal(t), settings: (() => { try { return t.getSettings(); } catch { return null; } })() })) }),
     // for the checks
-    state: () => ({ inCall: !!call, connected: !!(call && call.started), heard: heard.size, micInUse: [...handedOut].some((t) => t.readyState === 'live'), log: log.slice(), status, loudSec, speaking: !!(call && (call.playing.size > 0 || ctx.currentTime < call.playAt)), guarded: !!(call && agentTalking(call)) }),
+    state: () => ({ phone: PHONE, onLine: PHONE && lineLive(), autoCall, inCall: !!call, connected: !!(call && call.started), heard: heard.size, micInUse: [...handedOut].some((t) => t.readyState === 'live'), log: log.slice(), status, loudSec, speaking: !!(call && (call.playing.size > 0 || ctx.currentTime < call.playAt)), guarded: !!(call && agentTalking(call)) }),
   };
 })();
