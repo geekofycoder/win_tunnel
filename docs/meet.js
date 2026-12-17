@@ -26,7 +26,7 @@
   monitor.connect(ctx.destination);
   const myMic = ctx.createGain(); // the host's own voice, when "send my voice too" is on
   myMic.gain.value = 0;
-  myMic.connect(dest);
+  myMic.connect(dest); // the meeting hears the host; `ears` (below) lets the agent hear the host too
   let myMicStream = null;
 
   // ---------- the virtual microphone ----------
@@ -92,6 +92,7 @@
 
   // ---------- ears: the other people, from Meet's own <audio> elements ----------
   const ears = ctx.createGain();
+  myMic.connect(ears);
   const heard = new Map(); // track id -> source node
   function scanEars() {
     for (const el of document.querySelectorAll('audio, video')) {
@@ -187,6 +188,7 @@
   let call = null; // { ws, inFmt, outFmt, up, playAt, playing:Set, cutId, started, ended }
   const log = []; // transcript lines
   let status = '';
+  let loudSec = 0; // seconds of non-silent audio sent to the agent (for the checks)
 
   const proc = ctx.createScriptProcessor(4096, 1, 1);
   ears.connect(proc);
@@ -197,7 +199,11 @@
   proc.onaudioprocess = (e) => {
     const c = call;
     if (!c || !c.inFmt || c.ws.readyState !== WebSocket.OPEN) return;
-    const chunk = c.up(e.inputBuffer.getChannelData(0));
+    const input = e.inputBuffer.getChannelData(0);
+    let peak = 0;
+    for (let i = 0; i < input.length; i++) peak = Math.max(peak, Math.abs(input[i]));
+    if (peak > 0.01) loudSec += input.length / ctx.sampleRate;
+    const chunk = c.up(input);
     if (chunk.length) c.ws.send(JSON.stringify({ user_audio_chunk: encode(c.inFmt, chunk) }));
   };
 
@@ -363,7 +369,7 @@ summary { cursor: pointer; }
     el('div', { class: 'head' }, [el('span', { text: 'win_tunnel' }), ui.close]),
     el('div', { class: 'step' }, [ui.dot, ui.stepText]),
     el('label', {}, [ui.hear, 'Hear the agent on this computer']),
-    el('label', {}, [ui.mine, 'Send my own voice too']),
+    el('label', {}, [ui.mine, 'Send my voice too (use headphones)']),
     ui.go,
     ui.status,
     ui.log,
@@ -407,6 +413,6 @@ summary { cursor: pointer; }
   window.__wintunnel = {
     show() { ui.panel.hidden = false; render(); },
     // for the checks
-    state: () => ({ inCall: !!call, connected: !!(call && call.started), heard: heard.size, micInUse: [...handedOut].some((t) => t.readyState === 'live'), log: log.slice(), status }),
+    state: () => ({ inCall: !!call, connected: !!(call && call.started), heard: heard.size, micInUse: [...handedOut].some((t) => t.readyState === 'live'), log: log.slice(), status, loudSec, speaking: !!(call && (call.playing.size > 0 || ctx.currentTime < call.playAt)) }),
   };
 })();
