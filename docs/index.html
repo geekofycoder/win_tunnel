@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>win_tunnel</title>
+<style>
+  :root { --bg: #f8f9fa; --fg: #202124; --muted: #5f6368; --line: #dadce0; --accent: #1a73e8; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.55 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
+  main { max-width: 680px; margin: 0 auto; padding: 56px 24px 80px; }
+  h1 { font-size: 32px; margin: 0 0 8px; letter-spacing: -0.01em; }
+  h2 { font-size: 20px; margin: 44px 0 12px; }
+  p.lead { color: var(--muted); margin: 0 0 28px; font-size: 18px; }
+  ol { padding-left: 22px; } li { margin: 8px 0; }
+  .bm { display: inline-block; padding: 12px 20px; border-radius: 10px; background: var(--accent); color: #fff; font-weight: 600;
+        text-decoration: none; cursor: grab; box-shadow: 0 1px 3px rgba(0,0,0,.2); }
+  .bm:active { cursor: grabbing; }
+  .box { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 20px 22px; }
+  .row { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+  .hint { color: var(--muted); font-size: 14px; }
+  code, kbd { font: 14px ui-monospace, Menlo, Consolas, monospace; background: #eef0f2; padding: 1px 6px; border-radius: 6px; }
+  a.dl { color: var(--accent); font-weight: 600; }
+  ul.notes { color: var(--muted); font-size: 15px; padding-left: 20px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>win_tunnel</h1>
+  <p class="lead">Put a voice AI agent into a Google Meet call. The people in the call talk, and the agent answers them.</p>
+
+  <h2>Google Meet (any computer, nothing to install)</h2>
+  <div class="box">
+    <div class="row">
+      <a class="bm" id="bm" href="#">win_tunnel</a>
+      <span class="hint">Drag this button to your bookmarks bar. Show the bar with <kbd>Ctrl/⌘ + Shift + B</kbd>.</span>
+    </div>
+  </div>
+  <ol>
+    <li>Join your meeting at <b>meet.google.com</b> in Chrome or Edge.</li>
+    <li>Click the <b>win_tunnel</b> bookmark. A small panel opens.</li>
+    <li>In Meet, open <b>Settings → Audio → Microphone</b> and pick <b>AI agent (win_tunnel)</b>.</li>
+    <li>Click <b>Start call</b> on the panel. The agent greets the meeting, and what is said appears on the panel.</li>
+    <li>To speak yourself, tick <b>Send my own voice too</b>, or switch Meet's microphone back to your own.</li>
+  </ol>
+  <ul class="notes">
+    <li>The agent hears the other people in the call, never itself. You hear it on this computer unless you untick <b>Hear the agent</b>.</li>
+    <li>A call ends by itself after the agent's time limit. Click <b>Start call</b> again for a new one.</li>
+    <li>If the microphone is not in Meet's list, reload the Meet tab and click the bookmark before joining.</li>
+  </ul>
+
+  <h2>Windows app (Zoom, Teams, any desktop app)</h2>
+  <p>For apps outside the browser, download <a class="dl" id="exe" href="https://github.com/geekofycoder/win_tunnel/releases/latest/download/win_tunnel.exe">win_tunnel.exe</a>. It is one file.</p>
+  <ol>
+    <li>Talk to the agent yourself: double-click it. Use headphones.</li>
+    <li>Put the agent in a call: install the free <b>VB-Audio Virtual Cable</b> once, run <code>win_tunnel.exe --meeting</code>, then in the app set
+      <b>Microphone = CABLE Output</b> and <b>Speaker = your headphones</b>.</li>
+  </ol>
+  <p class="hint">Windows may say “Windows protected your PC” because the file is not signed: click <b>More info → Run anyway</b>.
+    Source and details: <a href="https://github.com/geekofycoder/win_tunnel">github.com/geekofycoder/win_tunnel</a>.</p>
+</main>
+<script>
+// The bookmark: on Meet it downloads meet.js from this site and runs it through a Trusted Types policy (Meet requires one);
+// a second click shows the panel again. Anywhere else it says where it works.
+(function () {
+  var site = new URL('./', location.href).href;
+  var code = "(function(){var B=" + JSON.stringify(site) + ";" +
+    "function note(t){var n=document.createElement('div');n.textContent=t;n.style.cssText='position:fixed;left:50%;top:16px;transform:translateX(-50%);max-width:90vw;padding:10px 14px;border-radius:8px;background:#202124;color:#fff;font:500 14px/1.4 system-ui,sans-serif;z-index:2147483647';document.documentElement.appendChild(n);setTimeout(function(){n.remove()},7000)}" +
+    "if(location.hostname!=='meet.google.com'&&!window.__wintunnelTest){note('win_tunnel works in Google Meet: open your meeting and click this bookmark there.');return}" +
+    "if(window.__wintunnel){window.__wintunnel.show();return}" +
+    "fetch(B+'meet.js',{cache:'no-store'}).then(function(r){if(!r.ok)throw Error('HTTP '+r.status);return r.text()}).then(function(t){" +
+    "var u=URL.createObjectURL(new Blob([t],{type:'text/javascript'}));" +
+    "try{if(window.trustedTypes)u=trustedTypes.createPolicy('wintunnel-loader',{createScriptURL:function(x){return x}}).createScriptURL(u)}catch(e){note('win_tunnel could not start: Meet blocked it.');return}" +
+    "var s=document.createElement('script');s.src=u;s.onerror=function(){note('win_tunnel could not start: Meet blocked it.')};document.head.appendChild(s)" +
+    "}).catch(function(e){note('win_tunnel could not start ('+e.message+').')})})();";
+  var a = document.getElementById('bm');
+  a.href = 'javascript:' + encodeURIComponent(code);
+  a.addEventListener('click', function (e) { e.preventDefault(); alert('Drag this button to your bookmarks bar, then click it in a Google Meet tab.'); });
+})();
+</script>
+</body>
+</html>

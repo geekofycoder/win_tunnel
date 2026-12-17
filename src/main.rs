@@ -1,0 +1,439 @@
+//! win_tunnel: talk to an ElevenLabs voice agent from the laptop, or put it into a meeting.
+//! See CLAUDE.md for the design. No API key: the agent is public and joined by agent_id.
+
+mod resample;
+
+use std::io::Write as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use clap::Parser;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{Device, FromSample, Host, SampleFormat, SizedSample, Stream, StreamConfig};
+use futures_util::{SinkExt, StreamExt};
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
+use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message;
+
+use resample::Resampler;
+
+const DEFAULT_AGENT: &str = "agent_7601m9wg1t3aeggrx748cgrxvyyk";
+const AGENT_NAME: &str = "Maria";
+
+#[derive(Parser)]
+#[command(version, about = "Talk to the Maria voice agent, standalone or inside a meeting")]
+struct Args {
+    /// Put the agent into Zoom/Meet/Teams through a virtual audio cable (Windows only)
+    #[arg(long)]
+    meeting: bool,
+    /// Print the audio devices and exit
+    #[arg(long)]
+    list_devices: bool,
+    /// Meeting mode: output device the agent speaks into
+    #[arg(long, default_value = "CABLE Input")]
+    cable: String,
+    /// Meeting mode: output device to listen to (what the meeting plays). Default: default speakers
+    #[arg(long)]
+    capture: Option<String>,
+    /// Standalone: microphone to use (default: system default)
+    #[arg(long)]
+    mic: Option<String>,
+    /// Standalone: speakers to use (default: system default)
+    #[arg(long)]
+    speaker: Option<String>,
+    /// Agent id to talk to
+    #[arg(long, default_value = DEFAULT_AGENT)]
+    agent: String,
+    /// Debug: no audio devices; send this text as the user's message instead
+    #[arg(long, hide = true)]
+    say: Option<String>,
+}
+
+#[tokio::main]
+async fn main() {
+    let args = Args::parse();
+    let result = if args.list_devices { list_devices() } else { run(args).await };
+    if let Err(e) = result {
+        eprintln!("Error: {e:#}");
+        wait_for_enter();
+        std::process::exit(1);
+    }
+}
+
+fn wait_for_enter() {
+    print!("Press Enter to close.");
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stdin().read_line(&mut String::new());
+}
+
+// ---------- devices ----------
+
+fn list_devices() -> Result<()> {
+    let host = cpal::default_host();
+    println!("Input devices (microphones):");
+    for d in host.input_devices()? {
+        println!("  {d}");
+    }
+    println!("Output devices (speakers, cables):");
+    for d in host.output_devices()? {
+        println!("  {d}");
+    }
+    Ok(())
+}
+
+/// Find a device by case-insensitive substring, or the default. Never falls back silently.
+fn pick(host: &Host, output: bool, name: Option<&str>, role: &str) -> Result<Device> {
+    let Some(name) = name else {
+        let d = if output { host.default_output_device() } else { host.default_input_device() };
+        return d.ok_or_else(|| anyhow!("no default {role} found"));
+    };
+    let needle = name.to_lowercase();
+    let mut devices = if output { host.output_devices()? } else { host.input_devices()? };
+    if let Some(d) = devices.find(|d| d.to_string().to_lowercase().contains(&needle)) {
+        return Ok(d);
+    }
+    let _ = list_devices();
+    bail!("{role} \"{name}\" not found (see the list above)")
+}
+
+// ---------- audio formats ----------
+
+#[derive(Clone, Copy, Debug)]
+enum Codec {
+    Pcm(u32),
+    Ulaw(u32),
+}
+
+impl Codec {
+    fn parse(s: &str) -> Result<Self> {
+        let (kind, rate) = s.split_once('_').ok_or_else(|| anyhow!("bad audio format {s}"))?;
+        let rate: u32 = rate.parse().with_context(|| format!("bad audio format {s}"))?;
+        match kind {
+            "pcm" => Ok(Codec::Pcm(rate)),
+            "ulaw" => Ok(Codec::Ulaw(rate)),
+            _ => bail!("unsupported audio format {s}"),
+        }
+    }
+    fn rate(self) -> u32 {
+        match self {
+            Codec::Pcm(r) | Codec::Ulaw(r) => r,
+        }
+    }
+    fn decode(self, bytes: &[u8]) -> Vec<f32> {
+        match self {
+            Codec::Pcm(_) => bytes
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+                .collect(),
+            Codec::Ulaw(_) => bytes.iter().map(|&b| ulaw_decode(b) as f32 / 32768.0).collect(),
+        }
+    }
+    fn encode(self, samples: &[f32]) -> Vec<u8> {
+        let to_i16 = |s: f32| (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+        match self {
+            Codec::Pcm(_) => samples.iter().flat_map(|&s| to_i16(s).to_le_bytes()).collect(),
+            Codec::Ulaw(_) => samples.iter().map(|&s| ulaw_encode(to_i16(s))).collect(),
+        }
+    }
+}
+
+fn ulaw_decode(b: u8) -> i16 {
+    let b = !b;
+    let exp = (b >> 4) & 7;
+    let mant = (b & 0x0f) as i32;
+    let mag = (((mant << 3) + 0x84) << exp) - 0x84;
+    (if b & 0x80 != 0 { -mag } else { mag }) as i16
+}
+
+fn ulaw_encode(s: i16) -> u8 {
+    let sign = if s < 0 { 0x80 } else { 0 };
+    let mag = ((s as i32).abs().min(32635) + 0x84) as u32;
+    let exp = (31 - mag.leading_zeros()).saturating_sub(7).min(7);
+    let mant = (mag >> (exp + 3)) & 0x0f;
+    !(sign | (exp << 4) as u8 | mant as u8)
+}
+
+// ---------- cpal streams ----------
+
+fn err_fn(e: cpal::Error) {
+    eprintln!("audio error: {e}");
+}
+
+/// Capture: downmix to mono f32 and push into the ring. Never blocks.
+fn input_stream(dev: &Device, cfg: StreamConfig, fmt: SampleFormat, prod: HeapProd<f32>) -> Result<Stream> {
+    fn build<T>(dev: &Device, cfg: StreamConfig, mut prod: HeapProd<f32>) -> Result<Stream>
+    where
+        T: SizedSample + Send + 'static,
+        f32: FromSample<T>,
+    {
+        let ch = cfg.channels as usize;
+        let s = dev.build_input_stream::<T, _, _>(
+            cfg,
+            move |data: &[T], _| {
+                // Average at most the first two channels: multichannel devices (BlackHole 16ch)
+                // carry the signal there, and averaging silent channels would make it quieter.
+                let used = ch.min(2);
+                for frame in data.chunks(ch) {
+                    let sum: f32 = frame[..used].iter().map(|&s| s.to_sample::<f32>()).sum();
+                    let _ = prod.try_push(sum / used as f32); // drop on overflow
+                }
+            },
+            err_fn,
+            None,
+        )?;
+        Ok(s)
+    }
+    match fmt {
+        SampleFormat::F32 => build::<f32>(dev, cfg, prod),
+        SampleFormat::I16 => build::<i16>(dev, cfg, prod),
+        SampleFormat::U16 => build::<u16>(dev, cfg, prod),
+        SampleFormat::I32 => build::<i32>(dev, cfg, prod),
+        f => bail!("unsupported input sample format {f}"),
+    }
+}
+
+/// Playback: pop mono f32 from the ring into every channel. On `flush`, drop the queue.
+fn output_stream(
+    dev: &Device,
+    cfg: StreamConfig,
+    fmt: SampleFormat,
+    cons: HeapCons<f32>,
+    flush: Arc<AtomicBool>,
+) -> Result<Stream> {
+    fn build<T>(dev: &Device, cfg: StreamConfig, mut cons: HeapCons<f32>, flush: Arc<AtomicBool>) -> Result<Stream>
+    where
+        T: SizedSample + FromSample<f32> + Send + 'static,
+    {
+        let ch = cfg.channels as usize;
+        let s = dev.build_output_stream::<T, _, _>(
+            cfg,
+            move |data: &mut [T], _| {
+                if flush.swap(false, Ordering::AcqRel) {
+                    cons.clear();
+                }
+                for frame in data.chunks_mut(ch) {
+                    let v = T::from_sample(cons.try_pop().unwrap_or(0.0));
+                    frame.fill(v);
+                }
+            },
+            err_fn,
+            None,
+        )?;
+        Ok(s)
+    }
+    match fmt {
+        SampleFormat::F32 => build::<f32>(dev, cfg, cons, flush),
+        SampleFormat::I16 => build::<i16>(dev, cfg, cons, flush),
+        SampleFormat::U16 => build::<u16>(dev, cfg, cons, flush),
+        SampleFormat::I32 => build::<i32>(dev, cfg, cons, flush),
+        f => bail!("unsupported output sample format {f}"),
+    }
+}
+
+/// Live audio: the two streams plus the tokio-side ring ends.
+struct Audio {
+    _streams: (Stream, Stream),
+    mic: HeapCons<f32>,
+    mic_rate: u32,
+    spk: HeapProd<f32>,
+    spk_rate: u32,
+    flush: Arc<AtomicBool>,
+}
+
+fn open_audio(args: &Args) -> Result<Audio> {
+    let host = cpal::default_host();
+    // (capture device, its config, playback device)
+    let (cap_dev, cap_cfg, out_dev) = if args.meeting {
+        if !cfg!(windows) {
+            bail!("--meeting needs Windows (it records the speakers with WASAPI loopback)");
+        }
+        let cable = pick(&host, true, Some(&args.cable), "cable device")?;
+        let cap = pick(&host, true, args.capture.as_deref(), "capture device")?;
+        if cap.to_string() == cable.to_string() {
+            bail!("the capture device must be your speakers/headphones, not the cable");
+        }
+        let cfg = cap.default_output_config()?; // loopback uses the render format
+        println!("Agent speaks into : {cable}");
+        println!("Agent listens to  : {cap} (loopback)");
+        println!("In Zoom/Meet set Microphone = \"CABLE Output\" and Speaker = {cap}.");
+        (cap, cfg, cable)
+    } else {
+        let mic = pick(&host, false, args.mic.as_deref(), "microphone")?;
+        let spk = pick(&host, true, args.speaker.as_deref(), "speaker")?;
+        let cfg = mic.default_input_config()?;
+        println!("Microphone : {mic}");
+        println!("Speakers   : {spk}");
+        println!("Use headphones for best results (otherwise {AGENT_NAME} can hear herself).");
+        (mic, cfg, spk)
+    };
+    let out_cfg = out_dev.default_output_config()?;
+
+    let mic_rate = cap_cfg.sample_rate();
+    let spk_rate = out_cfg.sample_rate();
+    let (mic_prod, mic) = HeapRb::<f32>::new(mic_rate as usize * 10).split();
+    let (spk, spk_cons) = HeapRb::<f32>::new(spk_rate as usize * 120).split();
+    let flush = Arc::new(AtomicBool::new(false));
+
+    let cap_fmt = cap_cfg.sample_format();
+    let out_fmt = out_cfg.sample_format();
+    let ins = input_stream(&cap_dev, cap_cfg.into(), cap_fmt, mic_prod)
+        .context("could not open the capture device")?;
+    let outs = output_stream(&out_dev, out_cfg.into(), out_fmt, spk_cons, flush.clone())
+        .context("could not open the playback device")?;
+    ins.play()?;
+    outs.play()?;
+    Ok(Audio { _streams: (ins, outs), mic, mic_rate, spk, spk_rate, flush })
+}
+
+// ---------- conversation ----------
+
+async fn run(args: Args) -> Result<()> {
+    let mut audio = if args.say.is_none() { Some(open_audio(&args)?) } else { None };
+
+    let url = format!("wss://api.elevenlabs.io/v1/convai/conversation?agent_id={}", args.agent);
+    println!("Connecting to {AGENT_NAME}…");
+    let (ws, _) = tokio_tungstenite::connect_async(url.as_str())
+        .await
+        .context("could not connect to ElevenLabs")?;
+    let (mut tx, mut rx) = ws.split();
+
+    // Set once the server tells us the formats.
+    let mut formats: Option<(Codec, Codec)> = None; // (input, output)
+    let mut up: Option<Resampler> = None; // mic rate -> agent input rate
+    let mut down: Option<Resampler> = None; // agent output rate -> speaker rate
+    let mut buf: Vec<f32> = Vec::new();
+    let mut res: Vec<f32> = Vec::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    // Audio events up to this id belong to a reply the user interrupted: don't play them.
+    let mut cut_id: i64 = -1;
+
+    loop {
+        tokio::select! {
+            msg = rx.next() => {
+                let msg = match msg {
+                    None => break,
+                    Some(Err(e)) => { eprintln!("connection error: {e}"); break; }
+                    Some(Ok(m)) => m,
+                };
+                let text = match msg {
+                    Message::Text(t) => t,
+                    Message::Close(f) => {
+                        if let Some(f) = f.filter(|f| !f.reason.is_empty()) {
+                            println!("({})", f.reason);
+                        }
+                        break;
+                    }
+                    _ => continue,
+                };
+                let v: Value = match serde_json::from_str(&text) { Ok(v) => v, Err(_) => continue };
+                match v["type"].as_str().unwrap_or("") {
+                    "conversation_initiation_metadata" => {
+                        let m = &v["conversation_initiation_metadata_event"];
+                        let inp = Codec::parse(m["user_input_audio_format"].as_str().unwrap_or("pcm_16000"))?;
+                        let out = Codec::parse(m["agent_output_audio_format"].as_str().unwrap_or("pcm_16000"))?;
+                        println!("Connected (conversation {}, in {inp:?}, out {out:?}). Start talking.\n",
+                            m["conversation_id"].as_str().unwrap_or("?"));
+                        if let Some(a) = &mut audio {
+                            a.mic.clear(); // drop audio captured before the call started
+                            up = Some(Resampler::new(a.mic_rate, inp.rate()));
+                            down = Some(Resampler::new(out.rate(), a.spk_rate));
+                        }
+                        formats = Some((inp, out));
+                        if let Some(say) = &args.say {
+                            let m = json!({"type": "user_message", "text": say});
+                            if tx.send(Message::text(m.to_string())).await.is_err() { break; }
+                        }
+                    }
+                    "audio" => {
+                        let (Some(a), Some((_, out)), Some(d)) = (&mut audio, formats, &mut down) else { continue };
+                        if v["audio_event"]["event_id"].as_i64().is_some_and(|id| id <= cut_id) { continue; }
+                        let Some(b64) = v["audio_event"]["audio_base_64"].as_str() else { continue };
+                        let Ok(bytes) = B64.decode(b64) else { continue };
+                        res.clear();
+                        d.process(&out.decode(&bytes), &mut res);
+                        a.spk.push_slice(&res);
+                    }
+                    "interruption" => {
+                        if let Some(id) = v["interruption_event"]["event_id"].as_i64() { cut_id = cut_id.max(id); }
+                        if let Some(a) = &audio { a.flush.store(true, Ordering::Release); }
+                    }
+                    "user_transcript" => {
+                        let t = v["user_transcription_event"]["user_transcript"].as_str().unwrap_or("");
+                        if !t.trim().is_empty() { println!("You:   {t}"); }
+                    }
+                    "agent_response" => {
+                        let t = v["agent_response_event"]["agent_response"].as_str().unwrap_or("");
+                        println!("{AGENT_NAME}: {t}");
+                    }
+                    "ping" => {
+                        let id = v["ping_event"]["event_id"].clone();
+                        if tx.send(Message::text(json!({"type": "pong", "event_id": id}).to_string())).await.is_err() { break; }
+                    }
+                    _ => {}
+                }
+            }
+            _ = tick.tick() => {
+                let (Some(a), Some((inp, _)), Some(u)) = (&mut audio, formats, &mut up) else { continue };
+                buf.clear();
+                buf.extend(a.mic.pop_iter());
+                res.clear();
+                if buf.is_empty() {
+                    // WASAPI loopback delivers nothing while the meeting is silent. Send silence
+                    // so the agent can tell the speaker has finished.
+                    res.resize(inp.rate() as usize / 10, 0.0);
+                } else {
+                    u.process(&buf, &mut res);
+                }
+                let chunk = B64.encode(inp.encode(&res));
+                if tx.send(Message::text(json!({"user_audio_chunk": chunk}).to_string())).await.is_err() { break; }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                let _ = tx.send(Message::Close(None)).await;
+                println!("\nHung up.");
+                return Ok(());
+            }
+        }
+    }
+    // Let the last words (usually the goodbye) finish playing, up to 3 s.
+    if let Some(a) = &audio {
+        for _ in 0..30 {
+            if a.spk.occupied_len() == 0 { break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await; // device buffer
+    }
+    drop(audio);
+    println!("\nCall ended.");
+    wait_for_enter();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ulaw_roundtrip() {
+        for s in [-32000i16, -1000, -10, 0, 10, 1000, 32000] {
+            let back = ulaw_decode(ulaw_encode(s)) as i32;
+            assert!((back - s as i32).abs() <= (s as i32).abs() / 16 + 8, "{s} -> {back}");
+        }
+    }
+
+    #[test]
+    fn resample_length_and_tone() {
+        // 1 s of 440 Hz at 48 kHz -> 16 kHz: ~16000 samples, tone survives the low-pass.
+        let x: Vec<f32> = (0..48000).map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48000.0).sin()).collect();
+        let mut r = Resampler::new(48000, 16000);
+        let mut out = Vec::new();
+        for c in x.chunks(4800) { r.process(c, &mut out); }
+        assert!((out.len() as i32 - 16000).abs() <= 1, "{}", out.len());
+        let peak = out[8000..].iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(peak > 0.9 && peak < 1.1, "{peak}");
+    }
+}
