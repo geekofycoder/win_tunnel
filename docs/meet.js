@@ -248,6 +248,18 @@
   const lineLive = () => [...pcs].some((pc) => {
     try { return isConnected(pc) && pc.getSenders().some((s) => s.track && handedOut.has(s.track) && s.track.readyState === 'live'); } catch { return false; }
   });
+  // Hang up the phone call the way a person would: the app's own hang-up button (Aircall marks it data-test="hangup-button").
+  // Its in-call button has no text; the one with text is "Decline" on an incoming call, used only if it is the only one.
+  let hangups = 0;
+  function hangUpPhone() {
+    if (call || ![...pcs].some(isConnected)) { render(); return; } // a new agent call started, or the call is already over
+    const visible = (b) => b.isConnected && !b.disabled && b.getClientRects().length > 0;
+    const btns = [...document.querySelectorAll('[data-test="hangup-button"], [data-testid="hangup-button"]')].filter(visible);
+    const btn = btns.find((b) => !b.textContent.trim()) || btns[0];
+    if (btn) { btn.click(); hangups++; status = 'The agent ended the call; hung up.'; }
+    else status = 'The agent ended the call: hang up in the phone app (its hang-up button was not found).';
+    render();
+  }
   // Tie the agent call to the phone call(s) connected now: they are answered, and their end ends it.
   function claimLine(conn) {
     conn.forEach((pc) => answeredPc.add(pc));
@@ -459,8 +471,16 @@
       if (call !== c) return;
       c.ended = true;
       call = null;
+      const tied = autoCall;
+      autoCall = false;
       // Let the last words finish; the agent's voice keeps playing from what is queued.
       status = ev.reason ? 'Call ended (' + ev.reason + ')' : 'Call ended';
+      // The agent ended its side of a phone call: hang the phone call up too, once its goodbye has played.
+      if (PHONE && tied && c.started && ui.hangup.checked) {
+        const wait = Math.max(0, c.playAt - ctx.currentTime) + 0.8;
+        status = 'The agent ended the call. Hanging up…';
+        setTimeout(hangUpPhone, wait * 1000);
+      }
       render();
     };
   }
@@ -569,7 +589,8 @@ summary { cursor: pointer; }
   const pref = (k, d) => { try { const v = localStorage.getItem('wintunnel:' + k); return v === null ? d : v === '1'; } catch { return d; } };
   ui.auto = el('input', { type: 'checkbox', checked: pref('auto', true) });
   ui.wait = el('input', { type: 'checkbox', checked: pref('wait', true) });
-  for (const k of ['auto', 'wait']) ui[k].addEventListener('change', () => { try { localStorage.setItem('wintunnel:' + k, ui[k].checked ? '1' : '0'); } catch { /* storage blocked */ } });
+  ui.hangup = el('input', { type: 'checkbox', checked: pref('hangup', true) });
+  for (const k of ['auto', 'wait', 'hangup']) ui[k].addEventListener('change', () => { try { localStorage.setItem('wintunnel:' + k, ui[k].checked ? '1' : '0'); } catch { /* storage blocked */ } });
   ui.go = el('button', { class: 'go', type: 'button', text: 'Start call' });
   ui.mute = el('button', { class: 'go mute', type: 'button', text: 'Mute', title: 'The call hears nothing from this side (the agent or you) until you unmute' });
   ui.mute.setAttribute('aria-pressed', 'false');
@@ -588,6 +609,7 @@ summary { cursor: pointer; }
     ...(PHONE ? [
       el('label', { title: 'The agent joins every call, incoming or placed, when it connects, and leaves when it ends. Off: use Start call and End call.' }, [ui.auto, 'Agent takes every call']),
       el('label', { title: 'The agent stays quiet (also while it rings) until the other person speaks, then greets them. Off: it greets as soon as it joins.' }, [ui.wait, 'Wait for them to say hello']),
+      el('label', { title: 'When the agent says goodbye and ends its side, the phone call is hung up in the app too. Not when you click End call here.' }, [ui.hangup, 'Hang up when the agent ends']),
     ] : []),
     el('label', {}, [ui.hear, 'Hear the agent on this computer']),
     el('label', {}, [ui.mine, 'Send my voice too (use headphones)']),
@@ -712,7 +734,8 @@ summary { cursor: pointer; }
     show() { ui.panel.hidden = false; render(); },
     // what the ears have found (for troubleshooting)
     debug: () => ({ mode: PHONE ? 'phone' : 'meet', frames: [...document.querySelectorAll('iframe')].map((f) => { try { return new URL(f.src).origin; } catch { return '(none)'; } }),
-      micRequests: gumLog, connections: [...pcs].map((pc) => ({ state: pc.connectionState, ice: pc.iceConnectionState, swappedIn: (onLine.get(pc) || []).filter((t) => t.readyState === 'live').length, agentSends: (() => { try { return pc.getSenders().filter((s) => s.track && handedOut.has(s.track)).length; } catch { return -1; } })() })), swaps,
+      micRequests: gumLog, connections: [...pcs].map((pc) => ({ state: pc.connectionState, ice: pc.iceConnectionState, swappedIn: (onLine.get(pc) || []).filter((t) => t.readyState === 'live').length, agentSends: (() => { try { return pc.getSenders().filter((s) => s.track && handedOut.has(s.track)).length; } catch { return -1; } })() })), swaps, hangups,
+      hangupButtons: document.querySelectorAll('[data-test="hangup-button"], [data-testid="hangup-button"]').length,
       receivers: receivers.size, streams: streams.size, heard: heard.size,
       candidates: [...streams].flatMap((st) => st.getAudioTracks()).map((t) => ({ kind: t.kind, state: t.readyState, fromCall: remote.has(t), local: isLocal(t), settings: (() => { try { return t.getSettings(); } catch { return null; } })() })) }),
     // for the checks
