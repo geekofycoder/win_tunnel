@@ -22,7 +22,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use resample::Resampler;
 
-/// The demo agents (all public, 1 hour call cap): (--lang code, agent id, name, menu label). The first is the default.
+/// The demo agents (all public, 2 minute call cap): (--lang code, agent id, name, menu label). The first is the default.
 const AGENTS: [(&str, &str, &str, &str); 4] = [
     ("fil", "agent_7601m9wg1t3aeggrx748cgrxvyyk", "Maria", "Filipino - Maria"),
     ("de", "agent_0801m9zxyf9fe9jtbw8jh1rmt39y", "Anna", "German - Anna"),

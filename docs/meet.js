@@ -19,12 +19,13 @@
   // Phone mode, on any page but Meet (e.g. a browser phone app): the agent's voice goes straight onto each call's line
   // (whatever microphone the app picked), and the agent starts when a call connects and stops when it ends.
   const PHONE = window.__wintunnelMode ? window.__wintunnelMode === 'phone' : location.hostname !== 'meet.google.com';
-  // All are public clinic-info callers (call cap 1 hour since 18 Dec 2026). The first is the default.
+  // All public (call cap 2 minutes since 18 Dec 2026). Clinic-info callers plus Layla, an Arabic sales caller. The first is the default.
   const AGENTS = [
     { id: DEFAULT_AGENT, label: 'Filipino – Maria' },
     { id: 'agent_0801m9zxyf9fe9jtbw8jh1rmt39y', label: 'German – Anna' },
     { id: 'agent_0401m9zxymg3fm2tvt9ew633kq5a', label: 'French – Sophie' },
     { id: 'agent_6501ma1a6knzfn4bzhd7shpsthxw', label: 'Hindi – Priya' },
+    { id: 'agent_9701m9sdw803ezrav655pbjrmdny', label: 'Arabic – Layla (sales)' },
   ];
 
   // ---------- audio graph ----------
@@ -38,10 +39,6 @@
   const monitor = ctx.createGain(); // the agent's voice on this computer
   voice.connect(monitor);
   monitor.connect(ctx.destination);
-  const myMic = ctx.createGain(); // the host's own voice, when "send my voice too" is on
-  myMic.gain.value = 0;
-  myMic.connect(out); // the meeting hears the host; `ears` (below) lets the agent hear the host too
-  let myMicStream = null;
 
   // ---------- the virtual microphone ----------
   const md = MediaDevices.prototype;
@@ -115,7 +112,6 @@
   // <audio>/<video> elements already on the page. Meet freezes RTCPeerConnection itself, so it is not touched, and every
   // hook is skipped quietly if Meet has locked it: the panel must always load.
   const ears = ctx.createGain();
-  myMic.connect(ears);
   const heard = new Map(); // track id -> { node, keep, track }
   const receivers = new Set();
   const streams = new Set();
@@ -367,7 +363,7 @@
   let status = '';
   let loudSec = 0; // seconds of non-silent audio sent to the agent (for the checks)
   // Echo guard: while the agent talks (and 0.7 s after), it is sent silence, so it can't hear itself coming back from a
-  // speaker in the room or someone's open mic. Off when "Let people interrupt the agent" is ticked.
+  // speaker in the room or someone's open mic. Always on: people cannot talk over the agent.
   const TAIL = 0.7;
   const agentTalking = (c) => c.playing.size > 0 || ctx.currentTime < c.playAt + TAIL;
 
@@ -381,7 +377,7 @@
     const c = call;
     if (!c || !c.inFmt || c.ws.readyState !== WebSocket.OPEN) return;
     let input = e.inputBuffer.getChannelData(0);
-    if (!ui.barge.checked && agentTalking(c)) input = new Float32Array(input.length);
+    if (agentTalking(c)) input = new Float32Array(input.length);
     let peak = 0;
     for (let i = 0; i < input.length; i++) peak = Math.max(peak, Math.abs(input[i]));
     if (peak > 0.01) loudSec += input.length / ctx.sampleRate;
@@ -424,6 +420,7 @@
     if (call) return;
     const agent = agentId();
     localStorage.setItem(AGENT_KEY, agent);
+    cancelClear();
     log.length = 0; // each call starts with its own transcript, so two agents never share one
     const ws = new WebSocket('wss://api.elevenlabs.io/v1/convai/conversation?agent_id=' + encodeURIComponent(agent));
     // Phone mode, "wait for hello": no opening line, so the agent says nothing into the ringing; it greets the person when
@@ -479,8 +476,8 @@
       if (PHONE && tied && c.started && ui.hangup.checked) {
         const wait = Math.max(0, c.playAt - ctx.currentTime) + 0.8;
         status = 'The agent ended the call. Hanging up…';
-        setTimeout(hangUpPhone, wait * 1000);
-      }
+        setTimeout(() => { hangUpPhone(); clearSoon(); }, wait * 1000);
+      } else clearSoon();
       render();
     };
   }
@@ -493,22 +490,32 @@
     stopVoice(c);
     try { c.ws.close(); } catch { /* closed */ }
     status = why || 'Hung up';
+    clearSoon();
     render();
   }
 
-  async function setMyVoice(on) {
-    if (on && !myMicStream) {
-      try {
-        myMicStream = await origGUM.call(navigator.mediaDevices, { audio: { echoCancellation: true, noiseSuppression: true } });
-        ctx.createMediaStreamSource(myMicStream).connect(myMic);
-      } catch {
-        ui.mine.checked = false;
-        status = 'Could not open your microphone';
+  // Phone mode: a few seconds after a call ends, the transcript fades away and the panel goes back to waiting.
+  let clearTimer = 0;
+  function cancelClear() {
+    clearTimeout(clearTimer);
+    clearTimer = 0;
+    if (ui.log) ui.log.classList.remove('fade');
+  }
+  function clearSoon() {
+    if (!PHONE) return;
+    cancelClear();
+    clearTimer = setTimeout(() => {
+      if (call) return;
+      ui.log.classList.add('fade');
+      clearTimer = setTimeout(() => {
+        if (call) return cancelClear();
+        log.length = 0;
+        if (![...pcs].some(isConnected)) status = 'Waiting for the next call';
         render();
-        return;
-      }
-    }
-    myMic.gain.value = on ? 1 : 0;
+        ui.log.classList.remove('fade');
+        clearTimer = 0;
+      }, 450);
+    }, 5000);
   }
 
   // ---------- panel ----------
@@ -563,9 +570,11 @@ input[hidden] { display: none; }
 .log { overflow-y: auto; overscroll-behavior: contain; max-height: 220px; font-size: 13px; display: flex; flex-direction: column; gap: 4px; }
 .log div b { font-weight: 500; color: #8ab4f8; }
 .log div.them b { color: #81c995; }
+.log { transition: opacity .4s ease-out; }
+.log.fade { opacity: 0; }
 details { font-size: 12px; color: #9aa0a6; }
 summary { cursor: pointer; }
-@media (prefers-reduced-motion: reduce) { .go { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .go, .log { transition: none; } }
 `,
   });
   const ui = {};
@@ -583,8 +592,6 @@ summary { cursor: pointer; }
   }
   const agentId = () => ((ui.agent.value === OTHER ? ui.custom.value : ui.agent.value) || DEFAULT_AGENT).trim();
   ui.hear = el('input', { type: 'checkbox', checked: true });
-  ui.mine = el('input', { type: 'checkbox', checked: false });
-  ui.barge = el('input', { type: 'checkbox', checked: false });
   // Phone-mode choices, remembered on this site.
   const pref = (k, d) => { try { const v = localStorage.getItem('wintunnel:' + k); return v === null ? d : v === '1'; } catch { return d; } };
   ui.auto = el('input', { type: 'checkbox', checked: pref('auto', true) });
@@ -592,7 +599,7 @@ summary { cursor: pointer; }
   ui.hangup = el('input', { type: 'checkbox', checked: pref('hangup', true) });
   for (const k of ['auto', 'wait', 'hangup']) ui[k].addEventListener('change', () => { try { localStorage.setItem('wintunnel:' + k, ui[k].checked ? '1' : '0'); } catch { /* storage blocked */ } });
   ui.go = el('button', { class: 'go', type: 'button', text: 'Start call' });
-  ui.mute = el('button', { class: 'go mute', type: 'button', text: 'Mute', title: 'The call hears nothing from this side (the agent or you) until you unmute' });
+  ui.mute = el('button', { class: 'go mute', type: 'button', text: 'Mute', title: 'The call hears nothing from the agent until you unmute' });
   ui.mute.setAttribute('aria-pressed', 'false');
   ui.stop = el('button', { class: 'go stop', type: 'button', text: 'End call', disabled: true });
   ui.ears = el('div', { class: 'step' });
@@ -612,8 +619,6 @@ summary { cursor: pointer; }
       el('label', { title: 'When the agent says goodbye and ends its side, the phone call is hung up in the app too. Not when you click End call here.' }, [ui.hangup, 'Hang up when the agent ends']),
     ] : []),
     el('label', {}, [ui.hear, 'Hear the agent on this computer']),
-    el('label', {}, [ui.mine, 'Send my voice too (use headphones)']),
-    el('label', { title: 'Off: the agent hears nothing while it talks, so it never hears itself. On: people can talk over it, but everyone must use headphones.' }, [ui.barge, 'Let people interrupt the agent']),
     el('div', { class: 'btns' }, [ui.go, ui.mute, ui.stop]),
     ui.status,
     ui.log,
@@ -680,7 +685,6 @@ summary { cursor: pointer; }
   // Keep Meet from reacting to clicks on the panel (it closes its own popups on outside clicks).
   for (const t of ['pointerdown', 'mousedown', 'touchstart', 'click']) ui.panel.addEventListener(t, (e) => e.stopPropagation());
   ui.hear.onchange = () => { monitor.gain.value = ui.hear.checked ? 1 : 0; };
-  ui.mine.onchange = () => setMyVoice(ui.mine.checked);
   for (const t of ['keydown', 'keyup', 'keypress']) ui.panel.addEventListener(t, (e) => e.stopPropagation());
 
   let lastLog = -1;
